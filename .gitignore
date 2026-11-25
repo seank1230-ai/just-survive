@@ -1,0 +1,9 @@
+# Godot cache and exported builds
+.godot/
+build/
+android/build/
+# local backups of main.gd
+*.bak
+.DS_Store
+web_build/
+web_build.zip

@@ -1,0 +1,80 @@
+# Just Survive — Godot 4 (vertical slice)
+
+Native-engine port: **Valley collapse** (earthquake, on foot) ending in a cliff jump into a kayak, then **Tsunami** (paddling through a flooded town).
+Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the menu.
+
+## Open it
+1. Install Godot 4.3+ (standard build) from godotengine.org.
+2. Project Manager → Import → select `project.godot`.
+3. Press F5. On desktop: arrows/WASD to steer, Space/Up jump (twice for double jump), Down duck.
+
+## What's in
+- Four looks, cycled with the button under RUN on the menu (remembered between runs): **Cel shaded** (flat two-tone lighting, ink outlines), **PS1 / N64** (low-res pixels, dither, wobbling vertices) and **Soft pastel** (soft shading, no outlines, muted pastel colours, thick layered mist, sun haze) and **90s retro** (chunky pixels, gritty high-contrast textures, stepped lighting that darkens in bands with distance, a small hard-banded palette, red dawn skies). Command line: `-- --cel`, `-- --ps1`, `-- --pastel` or `-- --retro` forces one.
+- Stormy sky, smoke columns on the horizon, slabs peeling off the canyon walls, burning wrecked cars, rubble at the wall feet, leaning poles with torn wires, pre-cracked road
+- Tremors drag you sideways and crack the floor; procedural heartbeat, breathing and rumble (no sound files). No footsteps: the running sound is your breathing, which gets faster and heavier the longer you've been running
+- Canyon walls, pine trees (snapped after the quake), utility poles, roadside boulders, road that turns to dirt track and mud
+- Earthquake ruptures: jagged full-width chasms, half cracks you steer round, staggered pairs, long cracks down the road
+- Mudslides: a scar opens down a canyon wall, boulders and torn trees tumble down it, then a lumpy flow with a dust cloud surges across the road
+- Whole fallen redwoods (roots, trunk, crown) across the road to jump; a crownless redwood leaning across at head height to slide under; wrecked cars to dodge
+- First-person run, double jump, duck, health + medkits, stamina vignette (the only HUD besides hearts and %)
+- Tease / rupture / climax pacing, fissures, falling beams, falling boulders with ground markers
+- Collapse wall behind you (look BEHIND to see it); hits pull it closer
+- Look left / right / behind buttons, plus gyroscope look on a phone
+- Swipe controls anywhere off the buttons: swipe left/right to steer, up to jump (climb in the skydive, paddle burst in the kayak), down to duck/dive. Keep your finger down after a swipe to hold that direction. The on-screen arrow buttons still work too.
+- The menu shows a live preview of the level you pick, playing in the background as you flip through levels.
+- Next level setting: *In order* plays earthquake, tsunami, skydive, volcano escape, the road home in story order from the level you pick. *Surprise me* plays the rest in a random order, so you never know which disaster comes next. Saved between sessions.
+- The skydive has three endings, chosen by which level comes next: the volcano erupts (leads straight into the dirt-bike escape), an earthquake rips the valley apart as you land (leads into the earthquake level), or a meteor hits the ocean and a tsunami pours down the valley (leads into the kayak). With Surprise me on, a skydive that ends the run picks one of the three at random. Test flags: `--skyend --endquake`, `--skyend --endtsunami`.
+- Haptics via `Input.vibrate_handheld` (works on Android; iOS support is limited)
+- Completion %
+
+## Export to phone
+- Android: Project → Install Android Build Template, set up the SDK, Export → Android. Needs a Google Play account ($25) to publish.
+- iOS: needs a Mac with Xcode and an Apple developer account ($99/yr).
+
+## Watch the animations
+The menu's top button plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
+
+## Opening
+First start of Valley collapse plays a 12 s cinematic: driving through the redwoods, the quake hits, a redwood falls on the car, you get out, the road opens and swallows the car, RUN! A SKIP button is top right; retries skip it. `-- --nocine` skips it from the command line.
+
+## Tsunami level
+- Intro: you turn and see the wave towering behind you, then PADDLE!
+- Steer with the arrows; UP is a paddle burst (outrun the wave), DOWN is brace (a side wave passes over you without damage, but you slow down)
+- The tsunami behind you: as the wave front passes each shoreline building on the left and right, it topples into the channel, sheds debris, splashes and sinks; the surge rides in front
+- Hazards: lightning (a glowing patch on the water, then a bolt into a column of spray with a spreading ring), drifting boats (some on fire), whirlpools that pull you in, waves sweeping in from the sides, drifting logs
+- Ending: a cargo floatplane roars in low from behind, lands ahead and drops its rear gate into the water; you paddle up the ramp into the hold, then turn to watch out of the open gate as it takes off, with the wave almost on the ramp before the plane climbs clear. The gate swings shut, SKYDIVE. The Skydive level itself is not built yet.
+- Test flags: `-- --autostart --tsunami` starts in the kayak, `-- --autostart --jump` starts 40 m before the cliff, `-- --rescue` starts just before the seaplane
+
+## Wingsuit skydive
+- Starts after the seaplane climbs away (or pick Level: Wingsuit skydive). You glide down from 1400 m over farmland, lakes and mountains in a wingsuit.
+- Left/right steer, up pulls up (slower), down dives (faster). Fly through clouds; dodge flocks of birds, airliners crossing your path and meteors (later on); grab medkits.
+- At 240 m the chute opens, you look up at the canopy, then drift down onto a field. Test flags: `-- --sky --autostart`, `-- --skyend` (starts just before the chute).
+
+## Next to port
+Snow avalanche, Volcano, Skydive, Endless mode with checkpoints.
+
+## Volcano escape (dirt bike)
+- Comes straight after the skydive's volcano ending: you land, the mountain erupts, you spot a dirt bike and the camera swings in over your shoulder. Can also be picked as Level: Volcano escape (bike).
+- Ride 1.5 km up a winding trail away from the volcano. Left/right steer, up hops the bike, down brakes.
+- Hazards: rocks, burning fallen trees and lava cracks across the trail (hop them), lava bombs arcing over from behind (their shadows show where they'll land, and they leave burning craters), dirt ramps for big air. First-aid kits float over the trail every couple of hundred metres (more often on easier settings), plus extra ones while you're hurt; ride through one for a heart. Lava pours down the mountainsides, and most of those streams spill out across the trail like the valley's mudslides (pass before it covers your side, steer round it or hop it) and about one in five trees on the slopes is on fire.
+- A lava flow chases you the whole way, a little slower than your top speed; crash or brake too much and it catches you.
+- The skydive starts with the burning seaplane flying just ahead of you, exploding and throwing fireballs and flaming wreckage back at you before it breaks apart.
+- Seen from your own eyes like the skydive: your handlebars and arms at the bottom of the screen, your buddy on a blue bike riding ahead, weaving round rocks and hopping logs.
+- Starts on a bright, beautiful day; the ash closes in the farther you ride until the sky is blood red and black, the sun a dim red glow and the lava the brightest thing left.
+- Ending: a last lava bomb throws you off the bike. You land on your back, get up, spot the red car from the valley and your buddy riding for it, see a burning rock from the volcano land right on him, run to the car, jump in and drive away up the trail: SAFE AT LAST.
+- Test flags: `-- --bike --autostart`, add `--bikeend` to start just before the ending.
+- After you climb into the car: SAFE AT LAST... then a giant asteroid comes down in front of you. You take the wheel for a 1 km drive in the dark with headlights: asteroids come screaming down onto one side of the road (a red ring warns you where) and leave burning craters to drive round, lava cracks cover part of the road, active fissures glow and then blast lava fountains, and more asteroids slam down ahead.
+- The trail ends at the main road: LEFT OR RIGHT? Turn left and you drive home, the ash clears to a warm evening and your family waves from the yard. You climb out and the camera pulls back... then the sky tears open and turns purple, its vast head rises out of the ground behind the house, filling the sky (red slit eyes, a crest of horns, a curtain of face tentacles curling on the ground), while you stand small in front of it holding up a red flare; one tentacle snatches your family, tentacles burst from the ground and drag the house under, and you run and jump into the swirling pit after them: TO BE CONTINUED. Turn right (or don't choose) and it's SAFE AND SOUND... until the earthquake hits and you're back at the start of the valley, one difficulty step harder each time round (back to your setting when you return to the menu).
+- Test flags: `--bikeend` (just before the bike ending), `--carend` (in the car just before the junction), add `--goleft` to take the home turn.
+
+## Final level: the road home (car)
+- Starts the moment you climb into the red car at the end of the volcano escape (FINAL LEVEL: THE ROAD HOME), or pick Level: The road home (car). It always comes straight after the bike.
+- Dying here restarts the car level, not the bike. Test flag: `-- --car --autostart`.
+
+- Junction, no choice: if you don't steer left or right, the car rolls to a stop, you climb out with your flare, and a world-ending asteroid comes down beyond the hills. Everything goes white, the camera pulls out into space, the blast spreads across the Earth, it cracks open and blows apart. GAME OVER. Test with `-- --bike --autostart --carend --stay`.
+- Home is a Cape Cod cottage (grey shingles, dark roof with a long dormer, brick chimney, white six-over-six windows, sunroom, hydrangeas, white picket fence). Your family and you are proper figures with faces, hair and hands; the family turns to watch you pull in. The sky opening is a black hole with a glowing accretion disc that takes on the colour of the sky.
+- The car level now has many more asteroids (single strikes plus left/right slaloms, and more falling out of the sky ahead) and is lit by fire: an orange haze and burning horizon instead of near-black.
+- Right turn at the junction: tyres screech, the camera breaks free and rises until the car is two red taillights in the dark valley, and the sky is full of burning asteroids. A time-lapse down the coast road (guardrail, cliffs, the ocean) with impacts and ash plumes behind, while the night turns indigo, grey, then a golden dawn over the sea. Back in the seat: SAFE... AT LAST. The coffee cup on the dash rattles, the road splits, a wall of debris swallows the sun, cut to black, and it loops back to the earthquake, harder. Test with `-- --bike --autostart --carend --goright`.
+- After you jump into the pit: a white flash and you fall in slow motion through a white void toward R'lyeh: cyclopean greenish-black monoliths leaning at wrong angles, titan-sized arches and ledges, glowing glyphs and slime, fragments drifting loose, a second city hanging upside down, and the stepped citadel with its carved portal. The camera pulls back from you (a speck) until Cthulhu, whole, fills the view, clinging to his city with both hands, wings spread. His eyes open on you. TO BE CONTINUED.
+- The junction now reads GO HOME (left), CONTINUE (right) or YIELD (a yield sign straight ahead: do nothing and the car stops). The doom ending's Earth is a painted map of the real continents with clouds, and several impacts break out across it.
+- The void after the jump is the same shifting purple sky as above the house, with the black hole behind him; Cthulhu is olive-green with a wrinkled brain-like head, burning eyes and a swaying beard of tentacles, and at the end he leans in and reaches for you.
