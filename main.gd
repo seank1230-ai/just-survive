@@ -334,57 +334,10 @@ void fragment() {
 }
 """
 
-# ultra: modern physically based look on top of any palette - no custom light model, so the
-# engine's own PBR lighting, shadows, SSAO/SSIL/SSR, glow and tonemapping do the work
-const ULTRA_COMMON := """
-varying vec3 wp;
-varying vec3 wn;
-vec2 box_uv(vec3 p, vec3 n) {
-	vec3 a = abs(n);
-	if (a.y > a.x && a.y > a.z) return p.xz;
-	if (a.x > a.z) return p.zy;
-	return p.xy;
-}
-"""
-
-const ULTRA_SHADER := """
-shader_type spatial;
-uniform sampler2D tex : filter_linear_mipmap_anisotropic, repeat_enable;
-uniform vec4 tint : source_color = vec4(1.0);
-uniform float tex_scale = 0.5;
-uniform float tex_amt = 0.3;
-uniform float emit = 0.0;
-uniform float rough = 0.8;
-uniform float metal = 0.0;
-%s
-void vertex() {
-	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	wn = (MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz;
-}
-void fragment() {
-	vec2 uv = box_uv(wp, wn) * tex_scale;
-	// the base detail plus a finer layer, so surfaces hold up close to the camera
-	float d = mix(texture(tex, uv).r, texture(tex, uv * 3.7 + 0.31).r, 0.35);
-	vec3 c = tint.rgb * mix(1.0, d * 1.12, 0.45);
-	ALBEDO = c;
-	ROUGHNESS = clamp(rough + (d - 0.85) * 0.5, 0.04, 1.0);
-	METALLIC = metal;
-	EMISSION = c * emit;
-}
-"""
-
-const ULTRA_POST_SHADER := """
-shader_type canvas_item;
-uniform vec2 res = vec2(1080.0, 1920.0);
-void fragment() {
-	vec3 c = texture(TEXTURE, UV).rgb;
-	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-	c = mix(vec3(l), c, 1.08);
-	vec2 q = UV - 0.5;
-	c *= 1.0 - dot(q, q) * 0.45;
-	COLOR = vec4(c, 1.0);
-}
-"""
+# ultra: an add-on to whichever look is chosen, never a replacement. Each style keeps its own
+# shaders, resolution, palette snapping and outlines; Ultra only adds real sun shadows (the
+# style light() functions multiply ATTENUATION, so shadows follow each style's own banding),
+# ambient occlusion, glow on bright/emissive things, and anti-aliasing for the smooth styles.
 
 # palettes per look; the vars below are filled from PAL[style] in _ready
 var PAL := {
@@ -435,7 +388,46 @@ var PAL := {
 }
 var style := "cel"
 var lite := false              # Light detail: lower render resolution, fewer objects
-var ultra := false             # Ultra detail: modern PBR lighting, shadows, SSAO/SSR, glow (desktop)
+var ultra := false             # Ultra detail: the chosen style plus shadows, SSAO and glow (desktop)
+var phone := false             # running on a phone or in a web browser
+var fps_label: Label           # frame-rate readout, shown only in debug/test builds
+var fps_t := 0.0
+var fps_worst := 0.0
+var perf_log := "--perf" in OS.get_cmdline_user_args()   # print the readout to the console too
+var perf_dumped := false
+var shots_taken := {}
+var shots_done := false
+# test-only flags (debug builds): --god can't be hurt in the sky, --autorift flies into the rip
+var test_god := OS.is_debug_build() and "--god" in OS.get_cmdline_user_args()
+var test_autorift := OS.is_debug_build() and "--autorift" in OS.get_cmdline_user_args()
+
+# --perf only: which meshes in the scene cost the most triangles (grouped by shape and parent)
+func _perf_dump() -> void:
+	var groups := {}
+	var stack: Array = [world]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		for c in n.get_children():
+			stack.append(c)
+		if n is MeshInstance3D and (n as MeshInstance3D).is_visible_in_tree() and (n as MeshInstance3D).mesh:
+			var mi := n as MeshInstance3D
+			var tris := 0
+			for s in mi.mesh.get_surface_count():
+				var arr := mi.mesh.surface_get_arrays(s)
+				var idx = arr[Mesh.ARRAY_INDEX]
+				tris += (idx.size() if idx != null and idx.size() > 0 else (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()) / 3
+			var ink := mi.material_override == ink_mat and ink_mat != null
+			var key := "%s %s tris=%d parent=%s" % ["INK" if ink else "", mi.mesh.get_class(), tris, mi.get_parent().name]
+			var g: Array = groups.get(key, [0, 0])
+			groups[key] = [g[0] + 1, g[1] + tris]
+	var keys := groups.keys()
+	keys.sort_custom(func(a, b): return groups[a][1] > groups[b][1])
+	var total := 0
+	for k in keys:
+		total += groups[k][1]
+	print("PERFDUMP total_tris=%d groups=%d" % [total, keys.size()])
+	for k in keys.slice(0, 20):
+		print("PERFDUMP %7d tris  x%-4d %s" % [groups[k][1], groups[k][0], k])
 var detail_btn: Button
 var FOG: Array
 var SKY_TOP: Array
@@ -578,6 +570,11 @@ const DIFF_GAP := [1.4, 1.0, 0.8, 0.68]         # spacing between obstacles
 const DIFF_HAZ := [1.45, 1.0, 0.78, 0.65]       # time between boulders, mudslides, tremors, lightning
 const DIFF_HP := [3, 3, 2, 1]                   # hearts you can have
 const DIFF_CATCHUP := [0.6, 0.25, 0.12, 0.05]   # how fast you pull away from the disaster when running clean
+# the skydive (and space) on top of those: more room between things, meteors aimed less tightly
+# at you, and longer to recover after a hit, on the easier settings
+const SKY_EASE := [1.6, 1.35, 1.0, 0.9]          # multiplies the gaps between obstacles and meteors
+const SKY_AIM := [8.0, 6.5, 4.0, 3.0]           # how far to the side meteors are aimed from you (m)
+const SKY_INVULN := [2.5, 2.0, 1.2, 1.0]        # seconds you can't be hit again after a hit
 var difficulty := 1
 var diff_btn: Button
 func max_hp() -> int:
@@ -766,6 +763,30 @@ func _ready() -> void:
 		dist = (SKY_ALT0 - SKY_CHUTE - 40.0) / SKY_SLOPE
 		next_z = -dist - 60.0
 		cloud_z = -dist
+	if "--rainbow" in args:
+		# test: straight onto the rainbow bridge
+		retry_level = "car"
+		_start()
+		for k in SECRETS:
+			found[k] = true
+		_start_rainbow()
+	if "--space" in args or "--spaceend" in args:
+		# test: straight through the rift into space, optionally near the black hole at the end
+		retry_level = "sky"
+		_start()
+		jt = 5.99
+		_update_skyintro(0.02)
+		crash_on = false
+		plane.visible = false
+		if crash_smoke != null:
+			crash_smoke.queue_free()
+			crash_smoke = null
+		_enter_rift()
+		jt = 0.59
+		_update_riftfall(0.02)
+		if "--spaceend" in args:
+			dist = BH_GRAB_AT - 150.0
+			next_z = -dist - 60.0
 	if "--tsunami" in args:
 		retry_level = "tsunami"
 	if "--autostart" in args:
@@ -793,6 +814,12 @@ func _ready() -> void:
 		_finish_cine()
 	if "--tour" in args:
 		_start_tour()
+	for a in args:
+		if a.begins_with("--tourat="):
+			# test: the tour from scene N
+			_start_tour()
+			tour = int(a.get_slice("=", 1)) - 1
+			_tour_next()
 	if "--cave" in args:
 		cine_seen = true
 		_start()
@@ -816,11 +843,14 @@ func _ready() -> void:
 		_fill_scenery()
 
 func _load_style() -> void:
-	lite = OS.has_feature("web") or OS.has_feature("mobile")
+	phone = OS.has_feature("web") or OS.has_feature("mobile")
+	lite = phone
 	var cfg := ConfigFile.new()
 	if cfg.load("user://style.cfg") == OK:
 		style = cfg.get_value("look", "style", style)
 		lite = cfg.get_value("look", "lite", lite)
+		# phones start on Light, but can opt into Ultra (shadows, glow, anti-aliasing; the
+		# mobile/web renderers skip its SSAO/SSIL). It costs frame rate, so it's never the default.
 		ultra = cfg.get_value("look", "ultra", false) and not lite
 		difficulty = cfg.get_value("look", "difficulty", difficulty)
 		surprise = cfg.get_value("look", "surprise", surprise)
@@ -874,10 +904,10 @@ func _build_viewport() -> void:
 	svc = SubViewportContainer.new()
 	svc.set_anchors_preset(Control.PRESET_FULL_RECT)
 	svc.stretch = true
-	svc.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if style in ["ps1", "retro"] and not ultra else CanvasItem.TEXTURE_FILTER_LINEAR
+	svc.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if style in ["ps1", "retro"] else CanvasItem.TEXTURE_FILTER_LINEAR
 	svc.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var ps := Shader.new()
-	ps.code = ULTRA_POST_SHADER if ultra else {"cel": CEL_POST_SHADER, "ps1": PSX_POST_SHADER, "pastel": PASTEL_POST_SHADER, "retro": RETRO_POST_SHADER}[style]
+	ps.code = {"cel": CEL_POST_SHADER, "ps1": PSX_POST_SHADER, "pastel": PASTEL_POST_SHADER, "retro": RETRO_POST_SHADER}[style]
 	post_mat = ShaderMaterial.new()
 	post_mat.shader = ps
 	svc.material = post_mat
@@ -885,11 +915,14 @@ func _build_viewport() -> void:
 	var svp := SubViewport.new()
 	svp.own_world_3d = true
 	svp.msaa_3d = Viewport.MSAA_DISABLED
+	var pixel_style := style in ["ps1", "retro"]
 	if ultra:
+		# pastel gets soft shadow edges; cel and the pixel styles get crisp, hard-edged ones
+		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_HIGH if style == "pastel" else RenderingServer.SHADOW_QUALITY_HARD)
+	if not pixel_style and ultra:
 		svp.msaa_3d = Viewport.MSAA_4X
 		svp.use_debanding = true
-		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_HIGH)
-	elif style not in ["ps1", "retro"] and not lite:
+	elif not pixel_style and not lite:
 		svp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	svp.handle_input_locally = false
 	svc.add_child(svp)
@@ -901,7 +934,8 @@ func _build_viewport() -> void:
 func _on_resize() -> void:
 	var vs := get_viewport().get_visible_rect().size
 	# cel wants full resolution for crisp ink (~640 rows in Light detail); ps1 renders at ~360 rows
-	var rows := 100000.0 if ultra else (360.0 if style == "ps1" else (360.0 if style == "retro" else (640.0 if lite else 100000.0)))
+	# (Ultra keeps the style's resolution: the pixel styles stay chunky)
+	var rows := 360.0 if style == "ps1" else (360.0 if style == "retro" else (640.0 if lite else 100000.0))
 	var shrink := maxi(1, int(round(vs.y / rows)))
 	svc.stretch_shrink = shrink
 	post_mat.set_shader_parameter("res", vs / shrink)
@@ -962,25 +996,14 @@ func _mat(c: Color, kind: String = "noise", scale: float = 0.5, emit: float = 0.
 		return mats[key]
 	if toon_shader == null:
 		toon_shader = Shader.new()
-		if ultra:
-			toon_shader.code = ULTRA_SHADER % ULTRA_COMMON
-		else:
-			toon_shader.code = {"cel": TOON_SHADER % TOON_COMMON, "ps1": PSX_SHADER % PSX_VERTEX, "pastel": TOON_SHADER % SOFT_COMMON, "retro": RETRO_SHADER % RETRO_COMMON}[style]
+		toon_shader.code = {"cel": TOON_SHADER % TOON_COMMON, "ps1": PSX_SHADER % PSX_VERTEX, "pastel": TOON_SHADER % SOFT_COMMON, "retro": RETRO_SHADER % RETRO_COMMON}[style]
 	var m := ShaderMaterial.new()
 	m.shader = toon_shader
 	m.set_shader_parameter("tex", _tex(kind))
 	m.set_shader_parameter("tint", c)
 	m.set_shader_parameter("tex_scale", scale)
-	m.set_shader_parameter("emit", emit)
-	if ultra:
-		# how shiny each kind of surface is: glossy paint, wet-looking water, matte bark and rock
-		var rm: Array = {"metal": [0.28, 0.35], "water": [0.06, 0.0], "skin": [0.55, 0.0], "windows": [0.3, 0.2],
-			"asphalt": [0.75, 0.0], "planks": [0.7, 0.0]}.get(kind, [0.85, 0.0])
-		m.set_shader_parameter("rough", rm[0])
-		m.set_shader_parameter("metal", rm[1])
-		m.set_shader_parameter("emit", emit * 1.6)
-		mats[key] = m
-		return m
+	# Ultra: glowing things (lava, lights, fire) burn a bit brighter so the glow picks them up
+	m.set_shader_parameter("emit", emit * 1.6 if ultra else emit)
 	if style == "pastel":
 		m.set_shader_parameter("tex_amt", 0.07)
 	if style == "retro" and level != "sky":
@@ -1025,7 +1048,7 @@ func _mi(mesh: Mesh, pos: Vector3, m: Material, parent: Node = null, ink: bool =
 	if parent == null:
 		parent = world
 	parent.add_child(mi)
-	if ink and style == "cel" and not ultra:
+	if ink and style == "cel":
 		var o := MeshInstance3D.new()
 		o.mesh = _ink_mesh(mesh)
 		o.material_override = _ink()
@@ -1127,21 +1150,19 @@ func _build_world() -> void:
 	env.fog_density = fog_base()
 	env.fog_sky_affect = 0.35
 	if ultra:
-		env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
-		env.tonemap_exposure = 1.05
+		# no filmic tonemap or saturation change: the style's own colours and post filter stay in charge
 		env.glow_enabled = true
-		env.glow_intensity = 0.55
-		env.glow_bloom = 0.04
+		env.glow_intensity = 0.5
+		env.glow_bloom = 0.03
 		env.glow_hdr_threshold = 1.0
 		env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
-		env.ssao_enabled = true
+		# ambient occlusion and bounced light: desktop renderer only (phones/web don't support them)
+		env.ssao_enabled = not phone
 		env.ssao_radius = 1.2
-		env.ssao_intensity = 1.6
-		env.ssil_enabled = true
-		env.ssr_enabled = true
-		env.ssr_max_steps = 48
-		env.adjustment_enabled = true
-		env.adjustment_saturation = 1.1
+		env.ssao_intensity = 1.2 if style == "pastel" else 1.6
+		if style in ["cel", "pastel"] and not phone:
+			env.ssil_enabled = true
+			env.ssil_intensity = 0.6
 	var we := WorldEnvironment.new()
 	we.environment = env
 	world.add_child(we)
@@ -1154,7 +1175,7 @@ func _build_world() -> void:
 	sun.shadow_enabled = ultra
 	if ultra:
 		sun.directional_shadow_max_distance = 140.0
-		sun.shadow_blur = 1.2
+		sun.shadow_blur = 1.2 if style == "pastel" else 0.0
 		sun.shadow_bias = 0.05
 	world.add_child(sun)
 
@@ -1184,10 +1205,7 @@ func _build_world() -> void:
 	rm.subdivide_width = 2
 	rm.subdivide_depth = 130
 	var rs := Shader.new()
-	if ultra:
-		rs.code = (CEL_ROAD_SHADER % ULTRA_COMMON).replace("render_mode specular_disabled;", "").replace("ROUGHNESS = 1.0;", "ROUGHNESS = 0.78;")
-	else:
-		rs.code = {"cel": CEL_ROAD_SHADER % TOON_COMMON, "ps1": PSX_ROAD_SHADER % PSX_VERTEX, "pastel": CEL_ROAD_SHADER % SOFT_COMMON, "retro": CEL_ROAD_SHADER.replace("filter_linear_mipmap", "filter_nearest").replace("* 1.15, 0.2)", "* 1.25, 0.48)") % RETRO_COMMON}[style]
+	rs.code = {"cel": CEL_ROAD_SHADER % TOON_COMMON, "ps1": PSX_ROAD_SHADER % PSX_VERTEX, "pastel": CEL_ROAD_SHADER % SOFT_COMMON, "retro": CEL_ROAD_SHADER.replace("filter_linear_mipmap", "filter_nearest").replace("* 1.15, 0.2)", "* 1.25, 0.48)") % RETRO_COMMON}[style]
 	var road_m := ShaderMaterial.new()
 	road_m.shader = rs
 	road_m.set_shader_parameter("tex", _tex("asphalt"))
@@ -1318,10 +1336,7 @@ func _build_chase() -> void:
 func _water_mat() -> ShaderMaterial:
 	var sh := Shader.new()
 	sh.code = WATER_SHADER % {"cel": TOON_COMMON, "ps1": PSX_VERTEX, "pastel": SOFT_COMMON, "retro": RETRO_COMMON}[style]
-	if ultra:
-		# glossy, reflective water (screen-space reflections pick up the sky and buildings)
-		sh.code = (WATER_SHADER % ULTRA_COMMON).replace("render_mode specular_disabled;", "").replace("ROUGHNESS = 0.7;", "ROUGHNESS = mix(0.04, 0.6, f); SPECULAR = 0.6;")
-	elif style == "retro":
+	if style == "retro":
 		sh.code = sh.code.replace("filter_linear_mipmap", "filter_nearest")
 	var m := ShaderMaterial.new()
 	m.shader = sh
@@ -1692,7 +1707,8 @@ func _build_sky() -> void:
 	# the landing site: black lava rock at the foot of an erupting volcano
 	var land_z := -(SKY_ALT0 - SKY_CHUTE) / SKY_SLOPE - 90.0
 	var basalt := _mat(Color8(84, 76, 74), "strata", 0.02)
-	var scorch := _mi(_cyl(1.0, 0.4, 20), Vector3(0, 0.25, land_z), _mat(Color8(132, 124, 108), "dirt", 0.02), sky_root, false)
+	var scorch := _mi(_cyl(1.0, 0.4, 20), Vector3(0, -0.17, land_z), _mat(Color8(132, 124, 108), "dirt", 0.02), sky_root, false)
+	# (its top sits just above the ground, so the bike's wheels aren't buried in it)
 	scorch.scale = Vector3(320, 1, 320)
 	var vz := land_z - 760.0
 	volc_z = vz
@@ -1896,9 +1912,13 @@ func _build_clouds() -> void:
 	under.albedo_color = PAL[style].CLOUD_UNDER
 	under.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	under.disable_fog = true
+	# far-off flat-coloured blobs: a low-poly sphere looks identical, and Godot's default
+	# (64 x 32 = 4224 triangles each, ~65 of them) was ~95% of every frame's triangles on phones
 	var puff := SphereMesh.new()
 	puff.radius = 1.0
 	puff.height = 2.0
+	puff.radial_segments = 12
+	puff.rings = 6
 	for g in (4 if lite else 7):
 		var c := Node3D.new()
 		c.position = Vector3(randf_range(-26, 26), randf_range(60, 95), -randf_range(70, 200))
@@ -2840,6 +2860,7 @@ func _under_look(zone: int) -> Dictionary:
 	return {"rock": Color8(118, 104, 90), "floor": Color8(110, 98, 86), "form": Color8(150, 136, 120), "hw": 12.0, "ceil": 9.0}
 
 func _start_under() -> void:
+	_found("under")
 	state = "underfall"
 	jt = 0.0
 	under_built = false
@@ -3258,6 +3279,7 @@ func _deep_zone(d: float) -> int:
 	return 2
 
 func _start_deep() -> void:
+	_found("deep")
 	state = "deepfall"
 	jt = 0.0
 	deep_built = false
@@ -4470,6 +4492,9 @@ func _set_level(name: String) -> void:
 		deep_lamp.visible = false
 	if kraken != null:
 		kraken.visible = false
+	# and out of space / away from any open rip, and the black hole back where it belongs
+	_return_teardown()
+	_space_teardown()
 	env.fog_sky_affect = 0.35
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	_clear_things()
@@ -4824,6 +4849,7 @@ func _begin_sky(keep_health: bool) -> void:
 	crash_on = false
 	cloud_z = -200.0
 	_start_skyintro()
+	_arm_rift()
 
 # in the seaplane's hold, flying through the storm: lightning hits, alarms, the gate drops,
 # you run for it and jump; you turn in the fall to see the plane trailing smoke, then spread
@@ -5253,12 +5279,13 @@ func _crash_chase(dt: float) -> void:
 		_burst(plane.position + Vector3(0, 2.2, -4.6), 14, Color8(255, 230, 140))
 		a_thumps.append([0.0, 0.6, 0.0])
 	if crash_boom_t <= 0.0:
-		crash_boom_t = randf_range(1.0, 1.5) * DIFF_HAZ[difficulty]
+		crash_boom_t = randf_range(1.0, 1.5) * DIFF_HAZ[difficulty] * SKY_EASE[difficulty]
 		crash_warn = false
 		_sky_blast(plane.position + Vector3(randf_range(-2.0, 2.0), 1.5, 5.0), 5.0)
 		var n_deb: int = 2 + (1 if difficulty >= 2 else 0)
 		for i in n_deb:
-			_sky_debris(plane.position + Vector3(randf_range(-3, 3), 2.0, 3.0), i == 0, spd)
+			# only Hard aims a piece of wreckage straight at you
+			_sky_debris(plane.position + Vector3(randf_range(-3, 3), 2.0, 3.0), i == 0 and difficulty >= 2, spd)
 		_say(["DODGE!", "LOOK OUT!", "MOVE!"][randi() % 3])
 
 func _crash_breakup() -> void:
@@ -5356,13 +5383,17 @@ func _update_sky(dt: float) -> void:
 		diry -= 1.0
 	if inp_up():
 		diry += 1.0
+	if test_autorift and rift != null:
+		# test flag --autorift: steer into the rip by itself
+		dirx = clampf((rift_x - px) * 0.6, -1.0, 1.0)
+		diry = clampf((rift_h - ly) * 0.6, -1.0, 1.0)
 	vx += (dirx * 14.0 - vx) * min(1.0, dt * 3.0)
 	px = clamp(px + vx * dt, -14.0, 14.0)
 	vly += (diry * 9.0 - vly) * min(1.0, dt * 3.0)
 	ly = clamp(ly + vly * dt, -10.0, 10.0)
-	# don't let a slope come up through you
+	# don't let a slope come up through you (no ground out in space)
 	var ground_y: float = _valley_h(px, -dist) + 8.0
-	if sky_alt() < ground_y:
+	if not space and sky_alt() < ground_y:
 		ly = ground_y - sky_path(dist)
 		vly = max(vly, 0.0)
 	var speed: float = SKY_FWD * DIFF_SPEED[difficulty] * (1.0 - 0.12 * clamp(vly / 9.0, 0.0, 1.0) + 0.15 * clamp(-vly / 9.0, 0.0, 1.0))
@@ -5375,6 +5406,10 @@ func _update_sky(dt: float) -> void:
 	# obstacles ahead, spaced by difficulty
 	var pz := -dist
 	while next_z > pz - 380.0:
+		if space:
+			_space_spawn(next_z, speed)
+			next_z -= randf_range(40.0, 70.0) * DIFF_GAP[difficulty] * SKY_EASE[difficulty]
+			continue
 		var r := randf()
 		if "--planes" in OS.get_cmdline_user_args():
 			_sky_plane(next_z, speed)
@@ -5386,7 +5421,11 @@ func _update_sky(dt: float) -> void:
 			_sky_kit(next_z)
 		else:
 			_sky_flock(next_z)
-		next_z -= lerp(70.0, 40.0, p) * randf_range(0.7, 1.3) * DIFF_GAP[difficulty]
+		next_z -= lerp(70.0, 40.0, p) * randf_range(0.7, 1.3) * DIFF_GAP[difficulty] * SKY_EASE[difficulty]
+	if space:
+		_update_sky_things(dt, pz)
+		_update_space(dt)
+		return
 	# clouds to fly through
 	while cloud_z > pz - 300.0:
 		_sky_cloud(cloud_z)
@@ -5402,10 +5441,11 @@ func _update_sky(dt: float) -> void:
 	meteor_t -= dt
 	if meteor_t <= 0.0 and p > 0.3:
 		_sky_meteor(speed)
-		meteor_t = randf_range(3.5, 6.0) * (1.4 - 0.6 * p) * DIFF_HAZ[difficulty]
+		meteor_t = randf_range(3.5, 6.0) * (1.4 - 0.6 * p) * DIFF_HAZ[difficulty] * SKY_EASE[difficulty]
 	_update_sky_things(dt, pz)
 	volc_root.scale = Vector3.ONE * lerp(0.4, 1.0, pow(p, 1.5))
-	if sky_path(dist) <= SKY_CHUTE:
+	_update_rift(dt, speed)
+	if state == "play" and sky_path(dist) <= SKY_CHUTE:
 		_start_chute()
 
 func inp_up() -> bool:
@@ -5587,7 +5627,9 @@ func _sky_streak(start: Vector3, vel: Vector3, life: float) -> void:
 func _sky_meteor(speed: float) -> void:
 	# a burning rock streaking in from ahead and above toward where you'll be
 	var T := 2.4
-	var target := Vector3(clamp(px + randf_range(-4.0, 4.0), -13.0, 13.0), 0, -dist - speed * T)
+	# aimed near you, not at you: on easier settings it's more likely to miss if you keep going
+	var aim: float = SKY_AIM[difficulty]
+	var target := Vector3(clamp(px + randf_range(-aim, aim), -13.0, 13.0), 0, -dist - speed * T)
 	target.y = _sky_y(target.z, clamp(ly + randf_range(-3.0, 3.0), -9.0, 9.0))
 	var dirv := Vector3(randf_range(-0.4, 0.4), 0.55, -0.75).normalized()
 	var v := 150.0
@@ -5607,6 +5649,8 @@ func _sky_meteor(speed: float) -> void:
 	var tm := SphereMesh.new()
 	tm.radius = 0.5
 	tm.height = 1.0
+	tm.radial_segments = 8    # one per trail particle: keep it cheap
+	tm.rings = 4
 	tm.material = _unshaded(Color(1.0, 0.55, 0.15, 0.55))
 	trail.mesh = tm
 	m.add_child(trail)
@@ -5617,9 +5661,10 @@ func _sky_meteor(speed: float) -> void:
 	a_hits.append([0.0, 1.5])
 
 func _sky_hit(why: String) -> void:
-	if invuln > 0.0:
+	if invuln > 0.0 or test_god:
 		return
 	_hit(1, why)
+	invuln = SKY_INVULN[difficulty]
 	vx += randf_range(-10.0, 10.0)
 	vly += randf_range(-6.0, 6.0)
 
@@ -5739,6 +5784,30 @@ func _update_sky_things(dt: float, pz: float) -> void:
 					shake = 1.5
 					flash = max(flash, 0.4)
 				gone = d.age > 4.0
+			"srock", "sjunk":
+				n.rotation += d.spin * dt
+				n.position += d.drift * dt
+				if not d.done and n.position.distance_to(me) < d.r + 0.7:
+					d.done = true
+					_sky_hit("An asteroid hit you." if d.t == "srock" else "Space junk hit you.")
+					shake = 1.4
+					_burst(n.position, 12, Color8(170, 160, 150))
+				gone = n.position.z > pz + 25.0
+			"sufo":
+				d.age += dt
+				n.position += d.vel * dt
+				n.rotation.y += dt * 6.0
+				if not d.done and n.position.distance_to(me) < 5.5:
+					d.done = true
+					_sky_hit("An alien ship rammed you.")
+					shake = 1.5
+					flash = max(flash, 0.4)
+				if not d.get("roar", false) and n.position.distance_to(me) < 180.0:
+					d["roar"] = true
+					_say("UFO!")
+					a_hits.append([0.0, 4.0])
+					Input.vibrate_handheld(150)
+				gone = d.age > 9.0
 		if gone:
 			n.queue_free()
 		else:
@@ -5778,6 +5847,14 @@ func _sky_cam(dt: float) -> void:
 		cam.look_at(me + Vector3(0.25, -1.6 - 1.6 * dive, -10.0), Vector3.UP)
 		cam.rotate_object_local(Vector3.BACK, -vx * 0.012 + sin(tt * 23.0) * 0.006 * shake)
 		cam.fov = lerp(cam.fov, 78.0 + 8.0 * dive, min(1.0, dt * 4.0))
+		# falling into the black hole: tidal forces stretch you out toward it (spaghettification),
+		# your feet staying put by the camera while your head is drawn away, and the view widens
+		var bk := bh_k()
+		sky_wings.scale = Vector3(1.0 - 0.45 * bk, 1.0 - 0.25 * bk, 1.0 + 5.0 * bk * bk)
+		sky_wings.position = me + Vector3(0.0, 0.0, -1.0 * 5.0 * bk * bk)
+		if bk > 0.0:
+			cam.fov = 78.0 + 50.0 * bk
+			cam.rotate_object_local(Vector3.BACK, bk * bk * sin(tt * 3.0) * 0.25)
 		sky_root.position = Vector3.ZERO
 		_update_buddy(dt)
 		return
@@ -5786,13 +5863,16 @@ func _sky_cam(dt: float) -> void:
 	_update_buddy(dt)
 
 func _update_buddy(dt: float) -> void:
-	buddy.visible = state == "play"
+	# your buddy comes through the black hole with you, stretched out just the same
+	buddy.visible = state == "play" or state == "bhfall"
 	if buddy.visible:
 		var tt2 := Time.get_ticks_msec() * 0.001
-		var target := Vector3(px * 0.7 + 1.6 + sin(tt2 * 0.5) * 1.5, sky_alt() - 3.6 + sin(tt2 * 0.7) * 0.6, -dist - 7.5)
-		buddy.position = Vector3(lerp(buddy.position.x, target.x, min(1.0, dt * 2.5)), target.y, target.z)
+		var bk := bh_k()
+		var target := Vector3(px * 0.7 + 1.6 + sin(tt2 * 0.5) * 1.5, sky_alt() - 3.6 + sin(tt2 * 0.7) * 0.6, -dist - 7.5 - 12.0 * bk)
+		buddy.position = Vector3(lerp(buddy.position.x, lerpf(target.x, px, bk), min(1.0, dt * 2.5)), target.y, target.z)
+		buddy.scale = Vector3(1.0 - 0.45 * bk, 1.0 - 0.25 * bk, 1.0 + 5.0 * bk * bk)
 		var pose: Node3D = buddy.get_node("pose")
-		pose.rotation = Vector3(-0.15 + sin(tt2 * 1.3) * 0.04, 0.0, -vx * 0.04 + sin(tt2 * 0.9) * 0.08)
+		pose.rotation = Vector3(-0.15 + sin(tt2 * 1.3) * 0.04, 0.0, -vx * 0.04 + sin(tt2 * 0.9) * 0.08 + bk * tt2 * 2.0)
 
 # pull the chute: the canopy snaps open, you slow right down and drift onto a field
 func _start_chute() -> void:
@@ -5807,6 +5887,7 @@ func _start_chute() -> void:
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.3, 0.0])
 	Input.vibrate_handheld(300)
+	_rift_remove()
 	for d in things:
 		if is_instance_valid(d.n):
 			d.n.queue_free()
@@ -5968,6 +6049,886 @@ func _volcano_erupt(dt: float, lt: float) -> void:
 			_lava_bomb()
 		if not bike_on:
 			shake = max(shake - dt * 0.8, 0.7)
+
+# ---------------------------------------------------------------- secret level: through the rift
+# Some skydives (RIFT_CHANCE), a rip in space-time tears open far ahead: a jagged white wound in
+# the sky with blue light, rays and sparks spilling out, and an alien ship comes flying out of it.
+# Whatever's on the other side pulls at you as you close in. Steer into it and you and your buddy
+# white out into deep space: glide past a ringed planet, dodging asteroids, wrecked satellites
+# and more alien ships, toward a black hole feeding on a supernova beside it - a stream of the
+# star's glowing gas, and stray asteroids, spiralling in and stretched out as they go. At the end
+# it takes you both: spaghettified down a tunnel of light, through the event horizon - and spat
+# back out over Earth. It has its own ending card, then the run goes on to the next level.
+# Runs on the skydive's rules (level stays "sky"); `space` swaps the world around you.
+# Test flags: --rift (the rip always opens, early), --space (straight in), --spaceend (near the end)
+const RIFT_CHANCE := 0.3
+const RIFT_AHEAD := 1100.0     # how far ahead the rip tears open
+const RIFT_HW := 7.0           # how close (sideways) you must be to fly through the rip
+const RIFT_HH := 12.0          # and up/down
+const BH_PULL := 520.0         # the pull through the rip reaches out this far
+const BH_IN := 3.2             # seconds falling in before the event horizon swallows you
+const SPACE_LEN := 2100.0      # how far you glide through space
+const BH_GRAB_AT := SPACE_LEN - 450.0   # the black hole gets hold of you here
+
+# the rip: a jagged vertical wound in the sky, white-hot at the edges with deep space and stars
+# inside, a wide blue glow round it, rays bursting out and sparks flung around. `open` 0..1 tears
+# it open. (The quad is 160 x 200 m: one unit across is 80 m, one unit up is 100 m.)
+const RIFT_SHADER := """
+shader_type spatial;
+render_mode unshaded, cull_disabled, fog_disabled, depth_draw_never, blend_mix, shadows_disabled;
+uniform float open = 0.0;
+uniform float seed = 0.0;
+
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+// straight-line in-betweens keep the edges jagged rather than smooth
+float jag(float x) {
+	float i = floor(x);
+	return mix(hash(vec2(i, seed)), hash(vec2(i + 1.0, seed)), fract(x));
+}
+void fragment() {
+	vec2 p = (UV - 0.5) * 2.0;
+	p.y = -p.y;
+	float L = 0.82 * sqrt(open);
+	float yl = p.y / max(L, 0.001);
+	float taper = sqrt(max(0.0, 1.0 - yl * yl));
+	// the centre line zig-zags and the width jumps about along the length, flickering
+	float c = 0.06 * (jag(p.y * 5.0 + TIME * 0.4) - 0.5) + 0.03 * (jag(p.y * 17.0 - TIME * 0.7) - 0.5);
+	float w = open * taper * (0.05 + 0.05 * jag(p.y * 9.0 + 40.0 + TIME * 0.3) + 0.025 * jag(p.y * 31.0 + 7.0));
+	float d = abs(p.x - c) - w;
+	vec3 white = vec3(1.0);
+	vec3 blue = vec3(0.22, 0.42, 1.0);
+	vec3 col;
+	float a;
+	if (d < 0.0) {
+		// inside: blinding white at the edges, deep space with stars further in
+		float k = clamp(-d / max(w, 0.001), 0.0, 1.0);
+		vec2 sp = floor(UV * 140.0);
+		float star = step(0.97, hash(sp + seed)) * (0.6 + 0.4 * sin(TIME * 3.0 + hash(sp) * 20.0));
+		vec3 deep = vec3(0.02, 0.03, 0.12) + vec3(star);
+		col = mix(white, mix(blue * 0.5, deep, 0.8), smoothstep(0.12, 0.75, k));
+		a = 1.0;
+	} else {
+		// outside: a wide blue glow, white-hot right at the edge
+		a = (0.85 * exp(-d * 7.0) + 0.35 * exp(-d * 2.2)) * open;
+		col = mix(blue, white, exp(-d * 30.0));
+		// light rays bursting out of the tear
+		vec2 q = vec2(p.x - c, p.y * 1.25);
+		float r = length(q);
+		float ang = atan(q.y, q.x);
+		float ray = pow(jag(ang * 7.0 + seed * 3.0), 5.0) * 1.2 + pow(jag(ang * 19.0 + 3.0 + TIME * 0.2), 8.0) * 0.8;
+		float rays = ray * exp(-r * 1.8) * open * smoothstep(0.0, 0.03, d);
+		col = mix(col, mix(blue, white, 0.6), clamp(rays / max(a + rays, 0.001), 0.0, 1.0));
+		a = max(a, rays);
+		// sparks flung out around it
+		vec2 sp = floor(UV * 90.0);
+		float tw = 0.5 + 0.5 * sin(TIME * 5.0 + hash(sp) * 30.0);
+		float spark = step(0.988, hash(sp + seed * 1.7)) * tw * exp(-r * 2.0) * open;
+		col = mix(col, white, spark);
+		a = max(a, spark);
+	}
+	a *= 1.0 - smoothstep(0.75, 1.0, max(abs(p.x), abs(p.y)));
+	ALBEDO = col;
+	ALPHA = clamp(a, 0.0, 1.0);
+}
+"""
+
+# falling through: painted on the inside of a big sphere round the camera (so you and your buddy
+# are still seen in front of it, stretched toward its middle). Light streaks rush down a swirling
+# tunnel straight ahead, the accretion disc's glow shifts from red-orange to blue the deeper you
+# go, and the black event horizon with its thin photon ring grows until it swallows the view.
+const WARP_SHADER := """
+shader_type spatial;
+render_mode unshaded, cull_front, fog_disabled, depth_draw_never, blend_mix, shadows_disabled;
+uniform float k = 0.0;
+uniform float alpha = 0.0;
+varying vec3 ldir;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void vertex() {
+	ldir = VERTEX;
+}
+void fragment() {
+	// angle away from straight ahead (the camera's -z): 0 dead centre, 1 at 90 degrees
+	vec3 d = normalize(ldir);
+	float r = max(acos(clamp(-d.z, -1.0, 1.0)) / 1.5708, 0.001);
+	float a = atan(d.y, d.x);
+	float depth = 0.25 / max(r, 0.02) + TIME * (2.0 + 10.0 * k);
+	float swirl = a + 1.5 * k / max(r, 0.08) + TIME * (0.5 + 3.0 * k);
+	float sa = fract(swirl / 6.2831853) * 24.0;
+	vec2 cell = vec2(floor(sa), floor(depth * 3.0));
+	float f = fract(depth * 3.0);
+	float streak = step(0.82 - 0.25 * k, hash(cell)) * smoothstep(0.0, 0.3, f) * (1.0 - f) * smoothstep(0.0, 0.3, fract(sa)) * (1.0 - fract(sa));
+	float band = 0.5 + 0.5 * sin(swirl * 3.0 + depth * 2.0);
+	vec3 hot = mix(vec3(0.5, 0.36, 1.0), vec3(0.62, 0.8, 1.0), k);
+	vec3 col = hot * band * 0.8 * smoothstep(1.1, 0.1, r) + vec3(1.0, 0.95, 0.9) * streak * 1.4;
+	float R = mix(0.04, 1.5, k * k * k);
+	float horizon = smoothstep(R, R - 0.03, r);
+	float ring = exp(-abs(r - R) * 70.0) * (1.0 - smoothstep(0.92, 1.0, k));
+	col = mix(col, vec3(0.0), horizon) + vec3(0.8, 0.84, 1.0) * ring;
+	ALBEDO = col;
+	ALPHA = clamp(alpha, 0.0, 1.0);
+}
+"""
+var rift_armed := false        # this skydive will have a rip
+var rift_at := 0.0             # the distance at which it tears open
+var rift: Node3D = null
+var rift_mat: ShaderMaterial = null
+var rift_z := 0.0
+var rift_x := 0.0
+var rift_h := 0.0
+var rift_t := 0.0
+var rift_closing := -1.0       # >= 0 once you've flown past it: it seals up
+var rift_ufo := false          # the ship has come out
+var space := false
+var space_built := false
+var space_won := false         # came home through the black hole (for the run's last card)
+var space_said := 0
+var space_root: Node3D = null  # fixed in space: the planet, the black hole and the supernova
+var space_stars: Node3D = null # rides along with you: the starfield
+var space_planet: Node3D = null
+const BH_R := 300.0                  # the space black hole's shadow radius (m)
+var space_bh: Node3D = null
+var space_nova: Node3D = null        # the supernova it's feeding on, off to its right
+var gas_stream: Array = []           # [node, t]: blobs of the star's gas on their way to the black hole
+var gas_spawn_t := 0.0
+var gas_mat: Material = null
+var bh_spin: Array = []              # [node, turn speed]: the accretion disc rings
+var nova_glow: Array = []            # [mesh, radius]: the glow round the pulsar's core
+var nova_shell: Node3D = null        # the pulsar's spinning beams
+var nova_flare: Node3D = null        # its flare spikes (kept facing you)
+var gas_mesh: SphereMesh = null
+var bh_debris: Array = []            # [node, angle, radius, start radius]: asteroids being swallowed
+var bh_spawn_t := 0.0
+var warp_mesh: MeshInstance3D = null # the tunnel you fall down (a sphere riding on the camera)
+var warp_mat: ShaderMaterial = null
+
+func _arm_rift() -> void:
+	var args := OS.get_cmdline_user_args()
+	# test builds (debug exports, like the ones on GitHub) open it every skydive so it can be
+	# checked; release builds keep it a rare, random event
+	rift_armed = tour < 0 and ("--rift" in args or OS.is_debug_build() or randf() < RIFT_CHANCE)
+	rift_at = 120.0 if "--rift" in args else randf_range(0.2, 0.5) * (SKY_ALT0 - SKY_CHUTE) / SKY_SLOPE
+	space_won = false
+
+func _open_rift() -> void:
+	_rift_remove()
+	rift_z = -dist - RIFT_AHEAD
+	rift_x = randf_range(5.0, 10.0) * (-1.0 if randf() < 0.5 else 1.0)
+	rift_h = randf_range(-4.0, 4.0)
+	rift = _node(Vector3(rift_x, _sky_y(rift_z, rift_h), rift_z))
+	var q := QuadMesh.new()
+	q.size = Vector2(160.0, 200.0)
+	var sh := Shader.new()
+	sh.code = RIFT_SHADER
+	rift_mat = ShaderMaterial.new()
+	rift_mat.shader = sh
+	rift_mat.set_shader_parameter("seed", randf() * 50.0)
+	rift_mat.set_shader_parameter("open", 0.0)
+	var mi := MeshInstance3D.new()
+	mi.mesh = q
+	mi.material_override = rift_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rift.add_child(mi)
+	rift_t = 0.0
+	rift_closing = -1.0
+	rift_ufo = false
+	a_thumps.append([0.0, 1.4, 0.0])
+	a_hits.append([0.0, 3.0])
+	Input.vibrate_handheld(150)
+
+func _rift_remove() -> void:
+	if rift != null and is_instance_valid(rift):
+		rift.queue_free()
+	rift = null
+	rift_mat = null
+
+# the rip tears open far ahead and you choose: let it take you, or fight the pull of what's on
+# the other side and glide on past, and it seals up behind you
+func _update_rift(dt: float, speed: float) -> void:
+	if rift == null:
+		if rift_armed and dist >= rift_at:
+			rift_armed = false
+			_open_rift()
+		return
+	rift_t += dt
+	var o := clampf(rift_t / 3.5, 0.0, 1.0)
+	o = o * o * (3.0 - 2.0 * o) * (0.94 + 0.06 * sin(rift_t * 23.0))
+	if rift_closing >= 0.0:
+		rift_closing += dt
+		o *= maxf(0.0, 1.0 - rift_closing / 0.8)
+		if rift_closing > 0.8:
+			_rift_remove()
+			return
+	rift_mat.set_shader_parameter("open", o)
+	if rift_t > 0.8 and rift_t - dt <= 0.8:
+		_say("A RIP IN SPACE-TIME!")
+		cap_t = 3.0
+	var ahead := pz_of(rift_z)
+	# an alien ship comes flying out of it as you close in
+	if not rift_ufo and rift_closing < 0.0 and ahead < 720.0:
+		rift_ufo = true
+		_spawn_ufo(rift.position, 3.0, speed)
+	# its gravity: the closer you get, the harder it drags you toward its middle
+	if rift_closing < 0.0 and ahead < BH_PULL and -dist > rift_z:
+		var g := 1.0 - ahead / BH_PULL
+		# (steering can still beat it if you fight it early; right at the edge it nearly wins)
+		vx += signf(rift_x - px) * minf(absf(rift_x - px), 6.0) * 5.5 * g * g * dt
+		vly += signf(rift_h - ly) * minf(absf(rift_h - ly), 6.0) * 4.0 * g * g * dt
+		shake = maxf(shake, 0.25 + 0.5 * g * g)
+		if g > 0.35 and g - dt * speed / BH_PULL <= 0.35:
+			_say("IT'S PULLING YOU IN!")
+			cap_t = 2.0
+			Input.vibrate_handheld(120)
+	if rift_closing < 0.0 and -dist <= rift_z:
+		if absf(px - rift_x) < RIFT_HW and absf(ly - rift_h) < RIFT_HH:
+			_enter_rift()
+		else:
+			rift_closing = 0.0
+			_say("THE RIFT CLOSED")
+
+# a flying saucer: it comes from `start` and passes close beside where you'll be in T seconds
+func _spawn_ufo(start: Vector3, T: float, speed: float) -> void:
+	var arrive_z := -dist - speed * T
+	var side := -1.0 if randf() < 0.5 else 1.0
+	var target := Vector3(px + side * randf_range(8.0, 12.0), _sky_y(arrive_z, ly + randf_range(3.0, 6.0)), arrive_z)
+	var n := _node(start)
+	_build_ufo(n)
+	n.rotation.z = -side * 0.3
+	var d := _add_thing("sufo", n, start.x, start.z, 0, 0.0)
+	d["vel"] = (target - start) / T
+	d["age"] = 0.0
+
+func _build_ufo(u: Node3D) -> void:
+	var hull := _mat(Color8(156, 166, 182), "metal", 1.0)
+	var belly := _mat(Color8(64, 70, 84), "metal", 1.0)
+	_mi(_cyl(5.0, 0.8, 16), Vector3.ZERO, hull, u)
+	_mi(_cyl(3.4, 0.6, 16), Vector3(0, -0.6, 0), belly, u)
+	_mi(_ball(2.3, 12, true), Vector3(0, 0.4, 0), _mat(Color8(110, 240, 210), "skin", 1.0, 1.0), u)
+	_mi(_cyl(2.2, 0.15, 12), Vector3(0, -0.95, 0), _mat(Color8(150, 255, 170), "skin", 1.0, 2.2), u, false)
+	var lamp := _mat(Color8(255, 220, 120), "skin", 1.0, 2.0)
+	for i in 10:
+		var a := TAU * i / 10.0
+		_mi(_ball(0.3, 6), Vector3(cos(a) * 5.05, 0.0, sin(a) * 5.05), lamp, u, false)
+
+func _enter_rift() -> void:
+	state = "riftfall"
+	jt = 0.0
+	space_built = false
+	shake = 1.3
+	flash = 1.0
+	_say("INTO THE RIFT!")
+	cap_t = 2.0
+	a_hits.append([0.0, 5.0])
+	a_thumps.append([0.0, 1.6, 0.0])
+	Input.vibrate_handheld(300)
+
+# white-out through the rip, then deep space fades up around you (and your buddy)
+func _update_riftfall(dt: float) -> void:
+	jt += dt
+	dist += SKY_FWD * dt
+	shake = maxf(shake - dt, 0.3)
+	if not space_built:
+		black_rect.color = Color(1, 1, 1, clampf(jt / 0.5, 0.0, 1.0))
+		if jt >= 0.6:
+			_build_space()
+		return
+	black_rect.color = Color(1, 1, 1, clampf(1.0 - (jt - 0.9) / 0.9, 0.0, 1.0))
+	if jt >= 1.8:
+		black_rect.color = Color(0, 0, 0, 0)
+		state = "play"
+		_say("LOST IN SPACE")
+		cap_t = 3.0
+
+# the end of the glide: the black hole takes you and your buddy
+func _start_bhfall() -> void:
+	state = "bhfall"
+	jt = 0.0
+	shake = 1.0
+	_say("PULLED IN!")
+	cap_t = 1.6
+	a_hits.append([0.0, 4.0])
+	a_thumps.append([0.0, 1.6, 0.0])
+	Input.vibrate_handheld(300)
+	for d in things:
+		if is_instance_valid(d.n):
+			d.n.queue_free()
+	things.clear()
+	if warp_mesh == null:
+		var sm := SphereMesh.new()
+		sm.radius = 150.0
+		sm.height = 300.0
+		sm.radial_segments = 48
+		sm.rings = 24
+		var wsh := Shader.new()
+		wsh.code = WARP_SHADER
+		warp_mat = ShaderMaterial.new()
+		warp_mat.shader = wsh
+		warp_mesh = MeshInstance3D.new()
+		warp_mesh.mesh = sm
+		warp_mesh.material_override = warp_mat
+		warp_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		cam.add_child(warp_mesh)
+	warp_mat.set_shader_parameter("k", 0.0)
+	warp_mat.set_shader_parameter("alpha", 0.0)
+	warp_mesh.visible = true
+
+# how far into the fall: 0 at the edge of the black hole, 1 at the event horizon
+func bh_k() -> float:
+	if state != "bhfall":
+		return 0.0
+	var k := clampf(jt / BH_IN, 0.0, 1.0)
+	return k * k * (3.0 - 2.0 * k)
+
+# falling into the black hole: you and your buddy are stretched out (spaghettified), the light
+# swirls into a tunnel and speeds up, the event horizon swallows the view - and then the ending
+# card, and on with the run
+func _update_bhfall(dt: float) -> void:
+	jt += dt
+	var k := bh_k()
+	space_stars.position = Vector3(px, sky_alt(), -dist)
+	_animate_space_bh(dt)
+	_update_gas_stream(dt)
+	_update_bh_debris(dt)
+	if jt < BH_IN + 0.5:
+		dist += SKY_FWD * dt * (1.0 + 2.5 * k)
+		shake = 0.4 + 1.2 * k
+		warp_mat.set_shader_parameter("k", k)
+		warp_mat.set_shader_parameter("alpha", clampf(jt / 0.35, 0.0, 1.0))
+		# rumbling harder and faster the deeper you go
+		if int(jt * (3.0 + 9.0 * k)) != int((jt - dt) * (3.0 + 9.0 * k)):
+			a_thumps.append([0.0, 0.5 + 1.0 * k, 0.0])
+			Input.vibrate_handheld(int(30 + 90 * k))
+		if jt > 1.2 and jt - dt <= 1.2:
+			_say("SPAGHETTIFICATION!")
+			cap_t = 1.6
+		if jt > 2.5 and jt - dt <= 2.5:
+			_say("THE EVENT HORIZON")
+			cap_t = 1.0
+		if jt >= BH_IN:
+			black_rect.color = Color(0, 0, 0, 1)
+			warp_mesh.visible = false
+		return
+	black_rect.color = Color(0, 0, 0, 1)
+	if jt >= BH_IN + 1.0:
+		_space_return()
+
+# ---- back over Earth: the rip in space-time tears open again in the sky over the valley and
+# spits you both out. It hangs there erupting (blasts of light, debris flung out, shockwaves)
+# while you glide down, pull the chute and land - and then you find the dirt bike.
+var ret_bh: Node3D = null       # the rip, open again over Earth
+var ret_mat: ShaderMaterial = null
+var ret_t := -1.0               # time since it spat you out (< 0: not happening)
+var ret_shock: MeshInstance3D = null
+
+func _space_return() -> void:
+	space_won = true
+	_space_teardown()
+	state = "play"
+	sky_root.visible = true
+	canopy.visible = false
+	# well above the chute height, so there's a long look at it on the way down
+	dist = (SKY_ALT0 - (SKY_CHUTE + 200.0)) / SKY_SLOPE
+	px = 0.0
+	ly = 0.0
+	vly = 0.0
+	vx = 0.0
+	next_z = -dist - 1e6           # no more birds or planes: just you, your buddy and the sky
+	meteor_t = 1e6
+	cloud_z = -dist - 60.0
+	_clear_things()
+	# the rip, far ahead over the volcano at the end of the valley: in view all the way down
+	ret_bh = _node(Vector3(-260.0, 640.0, volc_z + 150.0))
+	var q := QuadMesh.new()
+	q.size = Vector2(160.0, 200.0)
+	var sh := Shader.new()
+	sh.code = RIFT_SHADER
+	ret_mat = ShaderMaterial.new()
+	ret_mat.shader = sh
+	ret_mat.set_shader_parameter("seed", randf() * 50.0)
+	ret_mat.set_shader_parameter("open", 0.0)
+	var mi := MeshInstance3D.new()
+	mi.mesh = q
+	mi.material_override = ret_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	ret_bh.add_child(mi)
+	ret_bh.scale = Vector3.ONE * 4.0
+	if ret_shock == null:
+		var sm := SphereMesh.new()
+		sm.radial_segments = 24
+		sm.rings = 12
+		ret_shock = MeshInstance3D.new()
+		ret_shock.mesh = sm
+		var m := _glow_mat(Color(0.6, 0.7, 1.0, 0.5))
+		m.cull_mode = BaseMaterial3D.CULL_DISABLED
+		ret_shock.material_override = m
+		ret_shock.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if ret_shock.get_parent() != world:
+		world.add_child(ret_shock)
+	ret_shock.visible = false
+	ret_t = 0.0
+	black_rect.color = Color(1, 1, 1, 1)
+	flash = 1.0
+	shake = 1.5
+	_say("SPAT BACK OUT OVER EARTH!")
+	cap_t = 3.0
+	a_hits.append([0.0, 6.0])
+	a_thumps.append([0.0, 2.0, 0.0])
+	Input.vibrate_handheld(400)
+	# the dirt bike comes next: you land and ride
+	if run_left.has("bike"):
+		run_left.erase("bike")
+		run_left.push_front("bike")
+
+# the eruption: the rip tears wide, then keeps blasting out light and debris in pulses
+func _update_return(dt: float) -> void:
+	if ret_t < 0.0 or ret_bh == null:
+		return
+	# well into the ride it's behind you for good: put it away
+	if bike_on and bike_t > 30.0:
+		_return_teardown()
+		return
+	ret_t += dt
+	if ret_t < 1.0:
+		black_rect.color = Color(1, 1, 1, 1.0 - ret_t)
+	elif black_rect.color.a > 0.0 and state == "play":
+		black_rect.color = Color(0, 0, 0, 0)
+	var me := cam.global_position
+	ret_bh.look_at(Vector3(me.x, ret_bh.position.y, me.z), Vector3.UP)
+	var period := 2.2
+	var ph := fmod(ret_t, period)
+	var o := _smooth(clampf(ret_t / 1.2, 0.0, 1.0))
+	# it gapes wider with every blast, then settles back
+	ret_mat.set_shader_parameter("open", o * (0.88 + 0.12 * exp(-ph * 3.0)) * (0.97 + 0.03 * sin(ret_t * 23.0)))
+	# a pulse every couple of seconds: a shockwave of light and a burst of glowing debris
+	if ph < dt and ret_t > 0.3:
+		_burst(ret_bh.global_position, 40 if not lite else 20, Color8(170, 190, 255))
+		_burst(ret_bh.global_position, 24 if not lite else 12, Color8(255, 255, 255))
+		flash = maxf(flash, 0.35)
+		shake = maxf(shake, 0.6)
+		a_thumps.append([0.0, 1.3, 0.0])
+		Input.vibrate_handheld(120)
+		if int(ret_t / period) == 1:
+			_say("THE RIFT IS ERUPTING!")
+			cap_t = 2.5
+	ret_shock.visible = ph < 1.4
+	ret_shock.global_position = ret_bh.global_position
+	ret_shock.scale = Vector3.ONE * (40.0 + 520.0 * ph)
+	(ret_shock.material_override as StandardMaterial3D).albedo_color.a = 0.5 * maxf(0.0, 1.0 - ph / 1.4)
+
+func _return_teardown() -> void:
+	ret_t = -1.0
+	if ret_shock != null:
+		ret_shock.visible = false
+	if ret_bh != null and is_instance_valid(ret_bh):
+		ret_bh.queue_free()
+	ret_bh = null
+	ret_mat = null
+func _build_space() -> void:
+	_found("space")
+	space_built = true
+	space = true
+	space_said = 0
+	_clear_things()
+	_rift_remove()
+	_clear_bh_debris()
+	bh_spawn_t = 0.0
+	# finding the secret patches you up a little
+	health = mini(health + 1, max_hp())
+	dist = 0.0
+	px = 0.0
+	ly = 0.0
+	vly = 0.0
+	vx = 0.0
+	next_z = -160.0
+	sky_root.visible = false
+	canopy.visible = false
+	if space_root == null:
+		_build_space_world()
+	space_root.visible = true
+	space_stars.visible = true
+	buddy.position = Vector3(px + 1.6, sky_alt() - 3.6, -dist - 7.5)
+
+func _build_space_world() -> void:
+	# the starfield: points in two meshes (one draw call each), far beyond everything, riding along with you
+	space_stars = Node3D.new()
+	world.add_child(space_stars)
+	for big in [false, true]:
+		var st := SurfaceTool.new()
+		st.begin(Mesh.PRIMITIVE_POINTS)
+		var n: int = (300 if big else 1400) / (2 if lite else 1)
+		for i in n:
+			var v := Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1))
+			if v.length() < 0.05:
+				continue
+			var hue := randf_range(0.55, 0.7) if randf() < 0.7 else randf_range(0.05, 0.12)
+			st.set_color(Color.from_hsv(hue, randf_range(0.0, 0.35), randf_range(0.55, 1.0)))
+			st.add_vertex(v.normalized() * 7000.0)
+		var sm := StandardMaterial3D.new()
+		sm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		sm.vertex_color_use_as_albedo = true
+		sm.use_point_size = true
+		sm.point_size = 3.5 if big else 2.0
+		sm.disable_fog = true
+		var mi := MeshInstance3D.new()
+		mi.mesh = st.commit()
+		mi.material_override = sm
+		mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		space_stars.add_child(mi)
+	space_root = Node3D.new()
+	world.add_child(space_root)
+	# a ringed gas giant off to the left, slowly sliding past as you glide
+	space_planet = Node3D.new()
+	space_planet.position = Vector3(-3600.0, -700.0, -5600.0)
+	space_planet.rotation = Vector3(0.35, 0.0, 0.25)
+	space_root.add_child(space_planet)
+	var ps := SphereMesh.new()
+	ps.radius = 1000.0
+	ps.height = 2000.0
+	ps.radial_segments = 40
+	ps.rings = 20
+	_mi(ps, Vector3.ZERO, _mat(Color8(206, 150, 104), "strata", 0.004), space_planet, false)
+	var ring := TorusMesh.new()
+	ring.inner_radius = 1350.0
+	ring.outer_radius = 2100.0
+	ring.rings = 64
+	ring.ring_segments = 4
+	var ring_m := _unshaded(Color(0.86, 0.74, 0.58, 0.45))
+	ring_m.disable_fog = true
+	_mi(ring, Vector3.ZERO, ring_m, space_planet, false).scale = Vector3(1.0, 0.02, 1.0)
+	var ms := SphereMesh.new()
+	ms.radius = 150.0
+	ms.height = 300.0
+	ms.radial_segments = 20
+	ms.rings = 10
+	_mi(ms, Vector3(2600.0, 600.0, -4800.0), _mat(Color8(170, 168, 160), "noise", 0.02), space_root, false)
+	# the black hole at the end of the glide, straight ahead, getting bigger the closer you get.
+	# Built from the same low-poly pieces as everything else (so each look styles it): a ball of
+	# pure black, a tilted accretion disc of glowing rings turning at their own speeds with clumps
+	# riding round, a thin bright photon ring hugging the edge, the far side's light bent round
+	# behind it, and jets out of its poles. The whole thing turns to keep facing you.
+	space_bh = Node3D.new()
+	space_bh.position = Vector3(0.0, sky_path(SPACE_LEN) - 150.0, -(SPACE_LEN + 1400.0))
+	space_root.add_child(space_bh)
+	bh_spin = []
+	var hole := SphereMesh.new()
+	hole.radius = BH_R
+	hole.height = BH_R * 2.0
+	hole.radial_segments = 24
+	hole.rings = 12
+	var black := _unshaded(Color(0, 0, 0, 1))
+	black.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	black.disable_fog = true
+	_mi(hole, Vector3.ZERO, black, space_bh, false)
+	var disc := Node3D.new()
+	disc.rotation = Vector3(0.22, 0.0, 0.35)
+	space_bh.add_child(disc)
+	# [inner, outer (in black hole radii), colour, glow, turn speed]
+	var bands := [[1.25, 1.65, Color8(232, 236, 255), 2.2, 0.55], [1.65, 2.25, Color8(150, 128, 255), 1.5, 0.32], [2.25, 3.1, Color8(84, 52, 176), 0.9, 0.18]]
+	for b in bands:
+		var band_node := Node3D.new()
+		disc.add_child(band_node)
+		var t := TorusMesh.new()
+		t.inner_radius = BH_R * b[0]
+		t.outer_radius = BH_R * b[1]
+		t.rings = 40
+		t.ring_segments = 4
+		_mi(t, Vector3.ZERO, _mat(b[2], "noise", 0.01, b[3]), band_node, false).scale = Vector3(1.0, 0.05, 1.0)
+		var clump := _mat((b[2] as Color).lightened(0.35), "noise", 0.05, b[3] + 0.6)
+		var nc := 6 if lite else 10
+		for i in nc:
+			var a := TAU * i / nc + randf() * 0.4
+			var rr := BH_R * randf_range(b[0], b[1])
+			var ck := _mi(_rock_mesh(BH_R * randf_range(0.05, 0.1)), Vector3(cos(a) * rr, 0.0, sin(a) * rr), clump, band_node, false)
+			ck.rotation.y = -a
+			ck.scale = Vector3(1.0, 0.45, 2.6)
+		bh_spin.append([band_node, b[4]])
+	# jets blasting out of both poles
+	var jet := _glow_mat(Color(0.7, 0.78, 1.0, 0.55))
+	for sg in [-1.0, 1.0]:
+		_along(_taper(BH_R * 0.14, BH_R * 0.02, 1.0, 6), Vector3(0.0, sg * BH_R * 0.9, 0.0), Vector3(0.0, sg * BH_R * 5.5, 0.0), jet, disc)
+	# the far side of the disc, its light bent up over the top and down under the bottom
+	var lens := TorusMesh.new()
+	lens.inner_radius = BH_R * 1.04
+	lens.outer_radius = BH_R * 1.6
+	lens.rings = 40
+	lens.ring_segments = 4
+	var lm := _mi(lens, Vector3(0.0, 0.0, BH_R * 0.25), _mat(Color8(136, 116, 250), "noise", 0.01, 1.2), space_bh, false)
+	lm.rotation.x = PI * 0.5
+	lm.scale = Vector3(1.0, 0.04, 1.0)
+	# the photon ring: a thin, blinding edge round the black
+	var ph := TorusMesh.new()
+	ph.inner_radius = BH_R * 0.99
+	ph.outer_radius = BH_R * 1.06
+	ph.rings = 48
+	ph.ring_segments = 4
+	var pr := _unshaded(Color(0.86, 0.9, 1.0, 1.0))
+	pr.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	pr.disable_fog = true
+	var pm := _mi(ph, Vector3.ZERO, pr, space_bh, false)
+	pm.rotation.x = PI * 0.5
+	pm.scale = Vector3(1.0, 0.04, 1.0)
+	# the pulsar beside it, being fed on: a blinding blue-white core in a glowing halo, flare
+	# spikes, and two long thin beams shooting out of its poles that sweep slowly round
+	space_nova = Node3D.new()
+	space_root.add_child(space_nova)
+	var core := SphereMesh.new()
+	core.radius = BH_R * 0.22
+	core.height = BH_R * 0.44
+	core.radial_segments = 16
+	core.rings = 8
+	var hot := _unshaded(Color(0.95, 0.98, 1.0, 1.0))
+	hot.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	hot.disable_fog = true
+	_mi(core, Vector3.ZERO, hot, space_nova, false)
+	var halo := SphereMesh.new()
+	halo.radial_segments = 14
+	halo.rings = 7
+	nova_glow = []
+	for k in 3:
+		var g := _mi(halo, Vector3.ZERO, _glow_mat([Color(0.7, 0.85, 1.0, 0.55), Color(0.4, 0.6, 1.0, 0.3), Color(0.3, 0.4, 1.0, 0.15)][k]), space_nova, false)
+		nova_glow.append([g, BH_R * (0.35 + k * 0.35)])
+	# flare spikes: a long horizontal streak and a shorter cross
+	nova_flare = Node3D.new()
+	space_nova.add_child(nova_flare)
+	var flare := _glow_mat(Color(0.55, 0.7, 1.0, 0.45))
+	_box(Vector3(BH_R * 4.0, BH_R * 0.025, BH_R * 0.025), Vector3.ZERO, flare, nova_flare)
+	_box(Vector3(BH_R * 0.025, BH_R * 1.6, BH_R * 0.025), Vector3.ZERO, flare, nova_flare)
+	var d1 := _box(Vector3(BH_R * 1.8, BH_R * 0.02, BH_R * 0.02), Vector3.ZERO, flare, nova_flare)
+	d1.rotation.z = 0.6
+	var d2 := _box(Vector3(BH_R * 1.8, BH_R * 0.02, BH_R * 0.02), Vector3.ZERO, flare, nova_flare)
+	d2.rotation.z = -0.6
+	# the beams, out of both magnetic poles; the axis is tilted and spins round, so they sweep
+	nova_shell = Node3D.new()
+	space_nova.add_child(nova_shell)
+	var beam_axis := Node3D.new()
+	beam_axis.rotation = Vector3(0.0, 0.0, 0.55)
+	nova_shell.add_child(beam_axis)
+	var beam := _glow_mat(Color(0.6, 0.78, 1.0, 0.7))
+	var beam_soft := _glow_mat(Color(0.35, 0.5, 1.0, 0.25))
+	for sg in [-1.0, 1.0]:
+		_along(_taper(BH_R * 0.05, BH_R * 0.008, 1.0, 6), Vector3(0.0, sg * BH_R * 0.2, 0.0), Vector3(0.0, sg * BH_R * 14.0, 0.0), beam, beam_axis)
+		_along(_taper(BH_R * 0.16, BH_R * 0.03, 1.0, 6), Vector3(0.0, sg * BH_R * 0.2, 0.0), Vector3(0.0, sg * BH_R * 8.0, 0.0), beam_soft, beam_axis)
+		# bright knots running out along the beam
+		for k in 3:
+			var kn := _mi(_ball(BH_R * 0.04, 6), Vector3(0.0, sg * BH_R * (2.5 + k * 3.2), 0.0), hot, beam_axis, false)
+			kn.scale = Vector3(1.0, 2.5, 1.0)
+	# chunks of its glowing gas, for the stream into the black hole
+	gas_mesh = _rock_mesh(BH_R * 0.045)
+	gas_mat = _mat(Color8(150, 190, 255), "noise", 0.05, 1.8)
+
+func _glow_mat(c: Color) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	m.blend_mode = BaseMaterial3D.BLEND_MODE_ADD
+	m.albedo_color = c
+	m.disable_fog = true
+	return m
+
+# the black hole turns to keep facing you, its rings spin, and the supernova seethes
+func _animate_space_bh(dt: float) -> void:
+	var me := Vector3(px, sky_alt(), -dist)
+	space_bh.look_at(me, Vector3.UP)
+	for s in bh_spin:
+		(s[0] as Node3D).rotation.y += s[1] * dt
+	# the pulsar sits just behind the black hole, up and to its right as you see it, and stays
+	# in view the whole way in (its offset and size follow your distance)
+	var c := space_bh.global_position
+	var d := maxf(me.distance_to(c), BH_R * 2.0)
+	var fwd := (c - me) / d
+	var right := fwd.cross(Vector3.UP).normalized()
+	var up := right.cross(fwd)
+	space_nova.global_position = c + right * d * 0.3 + up * maxf(d * 0.2, BH_R * 3.4) + fwd * BH_R * 3.0
+	space_nova.scale = Vector3.ONE * clampf(2.2 * d / 2600.0, 0.9, 2.6)
+	var tt := Time.get_ticks_msec() * 0.001
+	nova_shell.rotation.y += dt * 0.6
+	nova_flare.look_at(me, Vector3.UP)
+	for i in nova_glow.size():
+		(nova_glow[i][0] as Node3D).scale = Vector3.ONE * nova_glow[i][1] * (1.0 + 0.12 * maxf(0.0, sin(tt * 6.0)) + 0.04 * sin(tt * 2.1 + i))
+
+# the black hole feeding: blobs of the supernova's gas are torn off its near side, arc across
+# the gap, and join the spiral into the black hole (where _update_bh_debris stretches them out)
+func _update_gas_stream(dt: float) -> void:
+	var c := space_bh.global_position
+	var me := Vector3(px, sky_alt(), -dist)
+	var fwd := (me - c).normalized()
+	var right := fwd.cross(Vector3.UP).normalized()
+	var up := right.cross(fwd)
+	var src := space_nova.global_position + (c - space_nova.global_position).normalized() * BH_R * 0.9
+	var hand_a := 0.35
+	var hand_r := BH_R * 2.0
+	var dst := c + (right * cos(hand_a) + up * sin(hand_a)) * hand_r
+	var ctrl := (src + dst) * 0.5 + up * BH_R * 0.9
+	gas_spawn_t -= dt
+	if gas_spawn_t <= 0.0:
+		gas_spawn_t = 0.12 if lite else 0.06
+		var n := MeshInstance3D.new()
+		n.mesh = gas_mesh
+		n.material_override = gas_mat
+		n.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		space_root.add_child(n)
+		gas_stream.append([n, 0.0])
+	var keep: Array = []
+	for g in gas_stream:
+		var n: Node3D = g[0]
+		g[1] += dt / 2.5
+		if g[1] >= 1.0:
+			# into the spiral round the black hole
+			bh_debris.append([n, hand_a, hand_r, hand_r])
+			continue
+		var t: float = g[1]
+		var pos := src.lerp(ctrl, t).lerp(ctrl.lerp(dst, t), t)
+		var ahead := src.lerp(ctrl, minf(t + 0.02, 1.0)).lerp(ctrl.lerp(dst, minf(t + 0.02, 1.0)), minf(t + 0.02, 1.0))
+		n.position = pos
+		if ahead.distance_to(pos) > 0.01:
+			n.look_at(ahead, up)
+		n.scale = Vector3(0.8, 0.8, 3.0 + 3.0 * t)
+		keep.append(g)
+	gas_stream = keep
+
+func _space_teardown() -> void:
+	var was := space
+	space = false
+	space_built = false
+	if space_root != null:
+		space_root.visible = false
+		space_stars.visible = false
+	_rift_remove()
+	rift_armed = false
+	if warp_mesh != null:
+		warp_mesh.visible = false
+	_clear_bh_debris()
+	if was:
+		black_rect.color = Color(0, 0, 0, 0)
+
+# what's coming at you out here: asteroids, wrecked satellites, more saucers, the odd medkit
+func _space_spawn(z: float, speed: float) -> void:
+	if -z > BH_GRAB_AT - 100.0:
+		return
+	var r := randf()
+	if r < 0.5:
+		for k in randi_range(1, 3):
+			_space_rock(z - k * randf_range(8.0, 16.0))
+	elif r < 0.72:
+		_space_junk(z)
+	elif r < 0.86:
+		var side := -1.0 if randf() < 0.5 else 1.0
+		var T := randf_range(3.0, 4.0)
+		var sz := -dist - speed * T - randf_range(300.0, 500.0)
+		_spawn_ufo(Vector3(side * randf_range(60.0, 120.0), _sky_y(sz, randf_range(20.0, 60.0)), sz), T, speed)
+	elif health < max_hp():
+		_sky_kit(z)
+	else:
+		_space_rock(z)
+
+func _space_rock(z: float) -> void:
+	var x: float = clamp(px + randf_range(-10.0, 10.0), -13.0, 13.0)
+	var h: float = clamp(ly + randf_range(-7.0, 7.0), -9.0, 9.0)
+	var r := randf_range(1.4, 4.2)
+	var a := _node(Vector3(x, _sky_y(z, h), z))
+	var rk := _mi(_rock_mesh(r), Vector3.ZERO, _mat(Color8(118, 106, 98), "strata", 0.6), a)
+	rk.scale = Vector3(randf_range(0.8, 1.3), randf_range(0.8, 1.3), randf_range(0.8, 1.3))
+	a.rotation = Vector3(randf() * TAU, randf() * TAU, 0.0)
+	var d := _add_thing("srock", a, x, z, r, r)
+	d["r"] = r * 1.1
+	d["spin"] = Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * 0.8
+	d["drift"] = Vector3(randf_range(-1.5, 1.5), randf_range(-0.8, 0.8), 0.0)
+
+func _space_junk(z: float) -> void:
+	var x: float = clamp(px + randf_range(-9.0, 9.0), -13.0, 13.0)
+	var h: float = clamp(ly + randf_range(-6.0, 6.0), -9.0, 9.0)
+	var s := _node(Vector3(x, _sky_y(z, h), z))
+	_box(Vector3(1.6, 1.6, 2.0), Vector3.ZERO, _mat(Color8(214, 170, 70), "metal", 1.0), s)
+	var panel := _mat(Color8(40, 64, 130), "windows", 2.0)
+	for sg in [-1.0, 1.0]:
+		_box(Vector3(4.2, 0.08, 1.5), Vector3(sg * 3.0, 0.0, 0.0), panel, s)
+	_mi(_cyl(0.05, 1.6, 4), Vector3(0, 1.4, 0), _mat(Color8(200, 200, 210), "metal", 1.0), s)
+	var d := _add_thing("sjunk", s, x, z, 3.0, 3.0)
+	d["r"] = 2.6
+	d["spin"] = Vector3(randf_range(-1, 1), randf_range(-1, 1), randf_range(-1, 1)) * 1.2
+	d["drift"] = Vector3(randf_range(-2.0, 2.0), randf_range(-1.0, 1.0), 0.0)
+
+# how strongly the black hole has hold of you (0 until near the end of the glide, 1 at the end)
+func bh_grip() -> float:
+	return clampf((dist - BH_GRAB_AT) / (SPACE_LEN - BH_GRAB_AT), 0.0, 1.0) if space else 0.0
+
+func _update_space(dt: float) -> void:
+	space_stars.position = Vector3(px, sky_alt(), -dist)
+	space_planet.rotation.y += dt * 0.02
+	if space_said == 0 and dist > 250.0:
+		space_said = 1
+		_say("A BLACK HOLE!")
+		cap_t = 2.5
+	elif space_said == 1 and dist > 900.0:
+		space_said = 2
+		_say("IT'S SWALLOWING EVERYTHING")
+		cap_t = 2.5
+	elif space_said == 2 and dist > BH_GRAB_AT:
+		space_said = 3
+		_say("IT'S PULLING YOU IN!")
+		cap_t = 2.5
+		a_thumps.append([0.0, 1.2, 0.0])
+		Input.vibrate_handheld(200)
+	var g := bh_grip()
+	if g > 0.0:
+		shake = maxf(shake, 0.2 + 0.7 * g)
+		if int(dist / 40.0) != int((dist - SKY_FWD * dt) / 40.0):
+			a_thumps.append([0.0, 0.4 + 0.8 * g, 0.0])
+	_animate_space_bh(dt)
+	_update_gas_stream(dt)
+	_update_bh_debris(dt)
+	if dist >= SPACE_LEN:
+		_start_bhfall()
+
+# asteroids spiralling into the black hole: whirled round faster and faster as they fall in,
+# stretched into long streaks toward it (spaghettified), and gone at the event horizon
+func _update_bh_debris(dt: float) -> void:
+	var c := space_bh.global_position
+	var me := Vector3(px, sky_alt(), -dist)
+	var fwd := (me - c).normalized()
+	var right := fwd.cross(Vector3.UP).normalized()
+	var up := right.cross(fwd)
+	bh_spawn_t -= dt
+	if bh_spawn_t <= 0.0:
+		bh_spawn_t = randf_range(0.9, 1.5) * (1.8 if lite else 1.0)
+		var n := Node3D.new()
+		space_root.add_child(n)
+		_mi(_rock_mesh(randf_range(12.0, 34.0)), Vector3.ZERO, _mat(Color8(150, 140, 205), "strata", 0.2, 0.5), n, false)
+		var r0 := BH_R * randf_range(2.2, 2.9)
+		bh_debris.append([n, randf() * TAU, r0, r0])
+	var keep: Array = []
+	for b in bh_debris:
+		var n: Node3D = b[0]
+		var s: float = clampf(1.0 - (b[2] - BH_R) / (b[3] - BH_R), 0.0, 1.0)
+		b[1] += dt * (0.25 + 1.6 * s * s)
+		b[2] -= dt * (BH_R * 0.15 + BH_R * 1.5 * s * s)
+		if b[2] <= BH_R * 1.02:
+			n.queue_free()
+			continue
+		n.position = c + (right * cos(b[1]) + up * sin(b[1])) * b[2]
+		n.look_at(c, up)
+		n.scale = Vector3(1.0 - 0.7 * s, 1.0 - 0.7 * s, 1.0 + 9.0 * s * s)
+		keep.append(b)
+	bh_debris = keep
+
+func _clear_bh_debris() -> void:
+	for b in bh_debris + gas_stream:
+		if is_instance_valid(b[0]):
+			b[0].queue_free()
+	bh_debris.clear()
+	gas_stream.clear()
+
+func _space_atmosphere() -> void:
+	var g := bh_grip()
+	var fc := Color8(34, 18, 60).lerp(Color8(64, 52, 150), g * 0.7)
+	env.fog_light_color = fc
+	env.fog_density = 0.00006
+	sky_mat.sky_horizon_color = fc
+	sky_mat.ground_horizon_color = fc
+	sky_mat.sky_top_color = Color8(3, 3, 12).lerp(Color(1, 1, 1), flash * 0.5)
+	sky_mat.ground_bottom_color = Color8(4, 6, 18)
+	sun.light_color = Color(1.0, 0.96, 0.9)
+	sun.light_energy = sun_base() + flash * 1.5
+	env.ambient_light_energy = amb_base() * 0.7 + flash * 0.9
 
 # ---------------------------------------------------------------- volcano escape (dirt bike)
 # you land at the foot of the erupting volcano, find a dirt bike and ride for your life back up
@@ -6144,6 +7105,8 @@ var bike_said_lava := false
 var bcam_pos := Vector3.ZERO
 
 func _bike_cx(t: float) -> float:
+	if geode or bigfoot:
+		return 0.0     # the cave and the forest lane run dead straight
 	var k: float = clampf(t / 120.0, 0.0, 1.0)
 	return (34.0 * sin(t * 0.004) + 12.0 * sin(t * 0.011 + 0.5) - 12.0 * sin(0.5)) * k
 
@@ -6156,6 +7119,10 @@ func _bike_flat_w(t: float) -> float:
 	return 14.0 + 260.0 * clampf(-t / 150.0, 0.0, 1.0) + 330.0 * clampf((t - (J_T - 160.0)) / 110.0, 0.0, 1.0)
 
 func _bike_h(off: float, t: float) -> float:
+	if geode:
+		return GEO_Y   # flat cave floor
+	if bigfoot:
+		return BF_Y    # flat forest lane
 	var d: float = absf(off)
 	var w := _bike_flat_w(t)
 	var rise: float = pow(maxf(0.0, d - w) / 90.0, 1.5) * 90.0
@@ -6455,6 +7422,8 @@ func _build_bike_world() -> void:
 
 func _bike_teardown() -> void:
 	bike_on = false
+	_geo_reset()
+	_bf_reset()
 	car_mode = false
 	if asteroid != null and is_instance_valid(asteroid):
 		asteroid.queue_free()
@@ -6500,7 +7469,7 @@ func _begin_bike(from_land: bool) -> void:
 	canopy.visible = false
 	sky_wings.visible = false
 	buddy.visible = false
-	_say("A DIRT BIKE!" if from_land else "ERUPTION! RIDE!")
+	_say("THERE'S A DIRT BIKE!" if from_land else "ERUPTION! RIDE!")
 	a_thumps.append([0.0, 0.8, 0.0])
 
 func _bike_setup(start_x: float) -> void:
@@ -6527,7 +7496,7 @@ func _bike_setup(start_x: float) -> void:
 	bt = 0.0
 	bpx = clampf(-start_x, -BIKE_HW, BIKE_HW)
 	bvx = 0.0
-	bpy = 0.0
+	bpy = _bike_ground(bpx, 0.0)   # standing on the ground, not sunk into it
 	bvy = 0.0
 	bspeed = 0.0
 	b_air = false
@@ -6541,6 +7510,8 @@ func _bike_setup(start_x: float) -> void:
 	bike_done = 0.0
 	bike_said_lava = false
 	bcam_pos = Vector3(start_x, 1.7, LAND_Z)
+	_geo_reset()
+	_arm_geode()
 	_bike_place()
 
 func _bike_place() -> void:
@@ -6549,7 +7520,9 @@ func _bike_place() -> void:
 	# face along the trail
 	var ahead := _bike_pos(bpx, bt + 4.0, bpy)
 	var yaw: float = atan2(ahead.x - p.x, ahead.z - p.z)
-	var pitch: float = -atan2(bvy, maxf(bspeed, 4.0)) if b_air else -atan2(b_last_g, 1.0)
+	# on the ground, tilt to the slope under the two wheels so neither sinks into it (even standing still)
+	var slope := (_bike_ground(bpx, bt + 0.72) - _bike_ground(bpx, bt - 0.72)) / 1.44
+	var pitch: float = -atan2(bvy, maxf(bspeed, 4.0)) if b_air else -atan2(slope, 1.0)
 	bike.rotation = Vector3(clampf(pitch, -0.7, 0.7), yaw, clampf(bvx * 0.05, -0.45, 0.45))
 	# keep the shared skydive variables pointing at you (lava bombs aim with them)
 	px = p.x
@@ -6565,13 +7538,24 @@ func _update_bike(dt: float) -> void:
 	shake = maxf(shake - dt * 2.5, 0.0)
 	invuln = max(invuln - dt, 0.0)
 	hurt = max(hurt - dt * 1.5, 0.0)
-	var going := bike_t > (1.6 if bike_from_land else 0.8)
+	var going := bike_t > (3.6 if bike_from_land else 0.8)
+	if bike_from_land and bike_t > 1.6 and bike_t - dt <= 1.6:
+		_say("CLIMB ON!")
+		cap_t = 1.6
+		a_hits.append([0.0, 1.5])
+	if bike_from_land and bike_t > 3.2 and bike_t - dt <= 3.2:
+		a_thumps.append([0.0, 1.0, 0.0])
+		Input.vibrate_handheld(80)
 	# steering and throttle (down brakes)
 	var dir := 0.0
 	if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A):
 		dir -= 1.0
 	if _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D):
 		dir += 1.0
+	if test_autorift and geo_mouth != null:
+		dir = clampf((geo_side * GEO_OFF - bpx) * 0.8, -1.0, 1.0)
+	if test_autorift and bf_gate != null:
+		dir = clampf((bf_side * CAR_HW - bpx) * 0.8, -1.0, 1.0)
 	var braking: bool = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
 	var top: float = (28.0 if car_mode else BIKE_TOP) * DIFF_SPEED[difficulty] * (0.55 if braking else 1.0)
 	if not going:
@@ -6610,8 +7594,22 @@ func _update_bike(dt: float) -> void:
 		wh.rotation.x += bspeed * dt / 0.36
 	bike_rider.position.y = 0.04 * sin(bike_t * 18.0) * (0.0 if b_air else bspeed / BIKE_TOP)
 	if car_mode:
+		_bf_fade_update(dt)
+		if bigfoot:
+			_bf_update(dt)
+			_bike_things(dt)
+			wheel.rotation.y = lerpf(wheel.rotation.y, -bvx * 0.09, 0.3)
+			return
+		_bf_gate_update(dt)
 		_carrun_tail(dt)
 		return
+	_geo_fade_update(dt)
+	if geode:
+		_geo_update(dt)
+		_bike_things(dt)
+		_bike_buddy(dt)
+		return
+	_geo_mouth_update(dt)
 	# the lava flow: always coming, a little slower than you at full speed
 	var lava_v: float = BIKE_TOP * DIFF_SPEED[difficulty] * 0.86 * clampf((bike_t - 1.0) / 2.0, 0.0, 1.0)
 	if bike_done > 0.0:
@@ -6977,6 +7975,8 @@ func _start_carrun(ct: float, off: float, v: float) -> void:
 	_say("DRIVE!")
 	cap_t = 1.6
 	c_tip = 2.0
+	_bf_reset()
+	_arm_bigfoot()
 	_bike_place()
 
 # a huge, non-damaging explosion: fireball, rising column, ring of dust
@@ -9585,6 +10585,1959 @@ func _bike_buddy(dt: float) -> void:
 	for wh in bb_wheels:
 		wh.rotation.x += maxf(bspeed, 8.0) * dt / 0.36
 
+
+# ---------------------------------------------------------------- secret level: the geode
+# Some volcano escapes (GEO_CHANCE; every time in test builds) the ground heaves beside the trail
+# and a giant geode bursts up out of it, split open on the trail side: a ring of purple amethyst
+# crystals round a dark hollow. Hug that edge of the trail as you pass and you ride straight in.
+# Inside is a long cave lined with glowing amethyst, where rock monsters stomp across the trail,
+# crystal clusters jut from the floor and crystals drop from the ceiling. You burst out near the
+# end of the valley, right by the red car - and the car level.
+# The cave runs on the bike's rules: `geode` swaps the trail for a straight, flat tunnel deep
+# underground (GEO_Y), so all the riding, hopping, crashing and the camera work unchanged.
+# Test flags: --geode (it opens almost at once), --ingeode (straight in)
+const GEO_CHANCE := 0.3
+const GEO_Y := -3000.0          # the cave floor, far below the valley
+const GEO_LEN := 760.0          # how far you ride through it
+const GEO_HW := BIKE_HW + 3.0   # the cave's half-width at the floor
+const GEO_H := 11.0             # ceiling height
+const GEO_BRIDGE := 1.45        # underside of the low rock bridges: you have to duck
+var bike_duck := 0.0            # 0..1, crouched low over the bars (hold DOWN in the geode)
+var geode := false              # riding inside it
+var geo_armed := false          # this ride will have one
+var geo_at := 0.0               # trail distance at which it bursts up
+var geo_mouth: Node3D = null    # the geode on the surface
+var geo_t0 := 0.0               # its spot along the trail
+var geo_side := 1.0             # which side of the trail it leans to (+ = screen-right)
+var geo_hit := false
+const GEO_OFF := BIKE_HW + 2.0  # it stands at the trail's edge, half off it
+const GEO_SCALE := 1.0
+const GEO_IN := BIKE_HW - 2.2   # steer out past this toward it and you ride in
+var geo_rise := -1.0            # time since it started to burst up (< 0: not yet)
+var geo_world: Node3D = null    # the cave
+var geo_lamp: OmniLight3D = null
+var geo_fade := -1.0            # the fade in or out (>= 0 while fading)
+var geo_fade_in := true
+var geo_next := 0.0             # next hazard along the cave
+var geo_said := 0
+var geo_mats: Array = []        # [deep purple, lavender, quartz] crystal materials
+
+func _arm_geode() -> void:
+	var args := OS.get_cmdline_user_args()
+	geo_armed = tour_force == "geode" or (tour < 0 and ("--geode" in args or "--ingeode" in args or OS.is_debug_build() or randf() < GEO_CHANCE))
+	geo_at = 60.0 if ("--geode" in args or "--ingeode" in args or tour_force == "geode") else randf_range(0.25, 0.45) * BIKE_LEN
+	geo_rise = -1.0
+	geo_hit = false
+	if geo_mouth != null and is_instance_valid(geo_mouth):
+		geo_mouth.queue_free()
+	geo_mouth = null
+
+func _geo_crystal_mats() -> Array:
+	if geo_mats.is_empty():
+		# 0 deep purple, 1 lavender, 2 quartz, 3 magenta (the rock monsters), 4 dark ruby
+		geo_mats = [_mat(Color8(104, 52, 168), "noise", 1.0, 0.35), _mat(Color8(178, 140, 232), "noise", 1.0, 0.45), _mat(Color8(236, 232, 246), "noise", 1.0, 0.3),
+			_mat(Color8(196, 70, 170), "noise", 1.0, 0.35), _mat(Color8(120, 24, 72), "noise", 1.0, 0.3)]
+	return geo_mats
+
+# a cluster of crystal points as one MultiMesh per colour: [points, along-axis dirs] -> one draw call each
+func _geo_crystals(parent: Node3D, pts: Array) -> void:
+	var mats := _geo_crystal_mats()
+	var buckets := [[], [], [], [], []]
+	for p in pts:
+		buckets[p[2]].append(p)
+	for k in 5:
+		if buckets[k].is_empty():
+			continue
+		var cm := CylinderMesh.new()
+		cm.top_radius = 0.0
+		cm.bottom_radius = 0.5
+		cm.height = 1.0
+		cm.radial_segments = 6
+		cm.rings = 1
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = cm
+		mm.instance_count = buckets[k].size()
+		for i in buckets[k].size():
+			var b: Array = buckets[k][i]
+			var at: Vector3 = b[0]
+			var dir: Vector3 = (b[1] as Vector3).normalized()
+			var size: float = b[3]
+			# the cone points along +y: turn +y onto dir
+			var axis := Vector3.UP.cross(dir)
+			var basis := Basis()
+			if axis.length() > 0.001:
+				basis = Basis(axis.normalized(), Vector3.UP.angle_to(dir))
+			elif dir.y < 0.0:
+				basis = Basis(Vector3.RIGHT, PI)
+			basis = basis.scaled(Vector3(size * 0.45, size * 1.6, size * 0.45))
+			mm.set_instance_transform(i, Transform3D(basis, at + dir * size * 0.6))
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = mm
+		mmi.material_override = mats[k]
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		parent.add_child(mmi)
+
+# ---- on the surface: the geode bursting up beside the trail
+func _geo_mouth_spawn() -> void:
+	# up ahead at the edge of the trail, its cut face turned toward you. Steer to that edge and
+	# you ride into it; stay on the rest of the trail and you just ride past - it's your choice
+	geo_t0 = bt + 150.0
+	geo_side = 1.0 if randf() < 0.5 else -1.0
+	var off := geo_side * GEO_OFF
+	var g := _bike_h(off, geo_t0)
+	geo_mouth = Node3D.new()
+	bike_world.add_child(geo_mouth)
+	geo_mouth.position = _bike_pos(off, geo_t0, g)
+	var c := _bike_pos(off * 0.6, geo_t0 - 25.0, g)
+	geo_mouth.look_at(Vector3(c.x, geo_mouth.position.y, c.z), Vector3.UP)
+	_build_cathedral(geo_mouth)
+	geo_mouth.scale = Vector3.ONE * GEO_SCALE
+	geo_mouth.position.y = g - 14.0
+	geo_rise = 0.0
+	a_thumps.append([0.0, 1.6, 0.0])
+	shake = maxf(shake, 1.0)
+	Input.vibrate_handheld(300)
+
+# a "cathedral" geode standing on end: a tall pointed arch, cut flat on the side facing you (-z).
+# From the edge in: a rough dark grey-green rind, a thin blue-grey agate band, a thick band of
+# white quartz, then a deep purple hollow packed with amethyst points. The back is rough rock.
+const CATH_H := 14.0             # height
+const CATH_W := 6.2              # half-width at the base
+const CATH_N := 28               # points round the outline
+var cath_jit: Array = []
+
+# a point on the outline (u: 0..1 round it, from the bottom left, up, over the top, down,
+# and back along the bottom), shrunk toward the middle by s
+func _cath_pt(u: float, s: float) -> Vector2:
+	var cx := 0.0
+	var cy := CATH_H * 0.42
+	var p: Vector2
+	if u < 0.8:
+		# up the left side and down the right: a pointed arch, widest low down, leaning a little
+		var side := -1.0 if u < 0.4 else 1.0
+		var k := (u / 0.4) if u < 0.4 else ((0.8 - u) / 0.4)    # 0 at the bottom, 1 at the top
+		var y := CATH_H * k
+		var hw := CATH_W * pow(maxf(0.0, 1.0 - pow(k, 2.4)), 0.62) * (1.0 + 0.06 * sin(k * 7.0))
+		p = Vector2(side * hw + 0.6 * k * k, y)
+	else:
+		var k2 := (u - 0.8) / 0.2
+		p = Vector2(lerpf(CATH_W, -CATH_W, k2), 0.0)
+	return Vector2(cx, cy) + (p - Vector2(cx, cy)) * s
+
+# a flat band between two outlines (s_out, s_in), at depth z, facing you
+func _cath_band(parent: Node3D, s_out: float, s_in: float, z: float, m: Material, rough: bool = false) -> void:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_normal(Vector3(0, 0, -1))
+	for i in CATH_N:
+		var u0 := float(i) / CATH_N
+		var u1 := float(i + 1) / CATH_N
+		var j0: float = cath_jit[i] if rough else 0.0
+		var j1: float = cath_jit[(i + 1) % CATH_N] if rough else 0.0
+		var a := _cath_pt(u0, s_out + j0)
+		var b := _cath_pt(u1, s_out + j1)
+		var c := _cath_pt(u1, s_in)
+		var d := _cath_pt(u0, s_in)
+		for tri in [[a, b, c], [a, c, d]]:
+			for q in [tri[0], tri[2], tri[1], tri[0], tri[1], tri[2]]:   # both sides
+				st.add_vertex(Vector3(q.x, q.y, z))
+	_mi(st.commit(), Vector3.ZERO, m, parent, false)
+
+func _build_cathedral(gm: Node3D) -> void:
+	cath_jit = []
+	for i in CATH_N:
+		cath_jit.append(randf_range(0.0, 0.05))
+	var rind := _mat(Color8(70, 78, 72), "noise", 0.6)
+	var rock := _mat(Color8(92, 96, 90), "strata", 0.4)
+	var agate := _mat(Color8(150, 166, 184), "strata", 1.2)
+	var quartz := _mat(Color8(238, 236, 240), "noise", 0.8, 0.15)
+	var purple := _unshaded(Color(0.22, 0.07, 0.34, 1.0))
+	purple.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	purple.cull_mode = BaseMaterial3D.CULL_DISABLED
+	# the cut face, band by band
+	_cath_band(gm, 1.0, 0.93, 0.0, rind, true)
+	_cath_band(gm, 0.93, 0.88, -0.02, agate)
+	_cath_band(gm, 0.88, 0.74, -0.04, quartz)
+	_cath_band(gm, 0.74, 0.0, 0.7, purple)          # the hollow's back, set in
+	# the hollow's walls, from the quartz band back to its floor
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in CATH_N:
+		var a := _cath_pt(float(i) / CATH_N, 0.74)
+		var b := _cath_pt(float(i + 1) / CATH_N, 0.74)
+		var q := [Vector3(a.x, a.y, -0.04), Vector3(b.x, b.y, -0.04), Vector3(b.x, b.y, 0.7), Vector3(a.x, a.y, 0.7)]
+		for idx in [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]:
+			st.add_vertex(q[idx])
+	st.generate_normals()
+	_mi(st.commit(), Vector3.ZERO, purple, gm, false)
+	# the body: the outline swept back and narrowed into rough rock, closed at the back
+	var bd := SurfaceTool.new()
+	bd.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var D := 4.5
+	for i in CATH_N:
+		var a := _cath_pt(float(i) / CATH_N, 1.0 + cath_jit[i])
+		var b := _cath_pt(float(i + 1) / CATH_N, 1.0 + cath_jit[(i + 1) % CATH_N])
+		var a2 := _cath_pt(float(i) / CATH_N, 0.82)
+		var b2 := _cath_pt(float(i + 1) / CATH_N, 0.82)
+		var q := [Vector3(a.x, a.y, 0.0), Vector3(b.x, b.y, 0.0), Vector3(b2.x, b2.y, D), Vector3(a2.x, a2.y, D)]
+		for idx in [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2]:
+			bd.add_vertex(q[idx])
+		var cc := _cath_pt(0.0, 0.0)
+		for tri in [[Vector3(a2.x, a2.y, D), Vector3(b2.x, b2.y, D), Vector3(cc.x, cc.y, D)]]:
+			for idx in [0, 1, 2, 0, 2, 1]:
+				bd.add_vertex(tri[idx])
+	bd.generate_normals()
+	_mi(bd.commit(), Vector3.ZERO, rock, gm, false)
+	# amethyst packed over the hollow's back and walls, pointing out at you, deep purple with
+	# lighter tips; white quartz points crowding the inner edge of the white band
+	var pts: Array = []
+	var n := 110 if lite else 220
+	for i in n:
+		var u := randf()
+		var s := sqrt(randf()) * 0.7
+		var p := _cath_pt(u, s)
+		var at := Vector3(p.x, p.y, 0.68 - 0.6 * (s / 0.7))
+		var dir := Vector3(randf_range(-0.5, 0.5), randf_range(-0.5, 0.5), -1.0)
+		pts.append([at, dir, 0 if randf() < 0.7 else 1, randf_range(0.35, 0.8)])
+	for i in (30 if lite else 60):
+		var u := randf()
+		var p := _cath_pt(u, randf_range(0.72, 0.76))
+		var mid := _cath_pt(u, 0.4)
+		var dir := Vector3(mid.x - p.x, mid.y - p.y, -1.2)
+		pts.append([Vector3(p.x, p.y, -0.02), dir, 2, randf_range(0.25, 0.5)])
+	_geo_crystals(gm, pts)
+	if not lite:
+		var gl := OmniLight3D.new()
+		gl.light_color = Color(0.72, 0.5, 1.0)
+		gl.light_energy = 2.5
+		gl.omni_range = 14.0
+		gl.position = Vector3(0, CATH_H * 0.4, -3.0)
+		gm.add_child(gl)
+
+func _geo_mouth_update(dt: float) -> void:
+	if geo_mouth == null:
+		if geo_armed and bt >= geo_at:
+			geo_armed = false
+			_geo_mouth_spawn()
+			if "--ingeode" in OS.get_cmdline_user_args():
+				_geo_enter()
+		return
+	if geo_rise >= 0.0:
+		geo_rise += dt
+		var k := _smooth(clampf(geo_rise / 2.2, 0.0, 1.0))
+		var g := _bike_h(geo_side * GEO_OFF, geo_t0)
+		geo_mouth.position.y = g - 0.3 - 13.7 * (1.0 - k)   # its base ends just below the ground
+		if geo_rise < 2.2:
+			shake = maxf(shake, 0.5)
+			if fmod(geo_rise, 0.3) < dt:
+				_burst(geo_mouth.position + Vector3(0, 1.0, 0), 14, Color8(150, 120, 90))
+		if geo_rise > 0.6 and geo_rise - dt <= 0.6:
+			_say("A GIANT GEODE!")
+			cap_t = 2.5
+		if geo_rise > 3.4 and geo_rise - dt <= 3.4 and bt < geo_t0 - 25.0:
+			_say(("STEER RIGHT" if geo_side > 0.0 else "STEER LEFT") + " TO GO IN\nOR RIDE ON PAST")
+			cap_t = 2.5
+	# reaching it: hugging its edge of the trail takes you in; anywhere else you just ride on by
+	if absf(bt - geo_t0) < 1.5 and geo_rise > 2.2 and geo_side * bpx > GEO_IN:
+		_geo_enter()
+		return
+	if bt > geo_t0 + 60.0:
+		geo_mouth.queue_free()
+		geo_mouth = null
+
+func _geo_enter() -> void:
+	if geo_mouth != null and is_instance_valid(geo_mouth):
+		geo_mouth.queue_free()
+	geo_mouth = null
+	geo_fade = 0.0
+	geo_fade_in = true
+	_say("INTO THE GEODE!")
+	cap_t = 1.6
+	a_thumps.append([0.0, 1.2, 0.0])
+	Input.vibrate_handheld(200)
+
+# the fade: to black, swap worlds, fade up (in), or to white, swap back, fade down (out)
+func _geo_fade_update(dt: float) -> void:
+	if geo_fade < 0.0:
+		return
+	var was := geo_fade
+	geo_fade += dt
+	var col := Color(0, 0, 0) if geo_fade_in else Color(1, 1, 1)
+	if geo_fade < 0.5:
+		black_rect.color = Color(col.r, col.g, col.b, geo_fade / 0.5)
+	else:
+		if was < 0.5:
+			if geo_fade_in:
+				_geo_inside()
+			else:
+				_geo_outside()
+		black_rect.color = Color(col.r, col.g, col.b, maxf(0.0, 1.0 - (geo_fade - 0.6) / 0.8))
+	if geo_fade >= 1.4:
+		black_rect.color = Color(0, 0, 0, 0)
+		geo_fade = -1.0
+
+func _geo_inside() -> void:
+	_found("geode")
+	geode = true
+	geo_said = 0
+	if geo_world == null:
+		_build_geo_world()
+	geo_world.visible = true
+	for d in bthings:
+		if is_instance_valid(d.n):
+			d.n.queue_free()
+		if d.has("mk") and is_instance_valid(d.mk):
+			d.mk.queue_free()
+	bthings.clear()
+	bt = 0.0
+	bpx = 0.0
+	bvx = 0.0
+	bpy = GEO_Y
+	bvy = 0.0
+	b_air = false
+	bb_t = 9.0
+	bb_off = 1.5
+	blava.visible = false
+	geo_next = 45.0
+	# finding the secret patches you up a little
+	health = mini(health + 1, max_hp())
+	invuln = 1.5
+	_bike_place()
+	_say("INSIDE THE GEODE")
+	cap_t = 2.5
+
+func _geo_outside() -> void:
+	geode = false
+	if geo_world != null:
+		geo_world.visible = false
+	for d in bthings:
+		if is_instance_valid(d.n):
+			d.n.queue_free()
+		if d.has("mk") and is_instance_valid(d.mk):
+			d.mk.queue_free()
+	bthings.clear()
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	# out near the end of the valley: a short ride on to the red car
+	bt = BIKE_LEN - 70.0
+	bpx = 0.0
+	bvx = 0.0
+	bpy = _bike_ground(0.0, bt)
+	bvy = 0.0
+	bnext = BIKE_LEN
+	bkit_next = BIKE_LEN
+	blava_t = bt - 110.0
+	blava.visible = true
+	bb_t = bt + 9.0
+	invuln = 1.5
+	_bike_place()
+	_say("OUT OF THE GEODE!")
+	cap_t = 2.5
+
+func _geo_reset() -> void:
+	geode = false
+	bike_duck = 0.0
+	geo_armed = false
+	geo_fade = -1.0
+	if geo_world != null:
+		geo_world.visible = false
+	if geo_mouth != null and is_instance_valid(geo_mouth):
+		geo_mouth.queue_free()
+	geo_mouth = null
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+
+# ---- the cave: a long tunnel of banded agate lined with amethyst, deep underground
+func _build_geo_world() -> void:
+	geo_world = Node3D.new()
+	sky_root.add_child(geo_world)
+	var L := GEO_LEN + 120.0
+	var z0 := LAND_Z - 40.0
+	var zc := z0 + L * 0.5
+	var floor_m := _mat(Color8(58, 46, 70), "strata", 0.3)
+	var agate := _mat(Color8(196, 188, 206), "strata", 0.25)
+	var dark_band := _mat(Color8(120, 104, 140), "strata", 0.25)
+	_box(Vector3(GEO_HW * 2.0 + 8.0, 1.0, L), Vector3(0, GEO_Y - 0.5, zc), floor_m, geo_world)
+	for s in [-1.0, 1.0]:
+		_box(Vector3(2.0, GEO_H + 4.0, L), Vector3(s * (GEO_HW + 3.0), GEO_Y + GEO_H * 0.5, zc), agate, geo_world)
+		_box(Vector3(0.4, 1.2, L), Vector3(s * (GEO_HW + 1.9), GEO_Y + 3.0, zc), dark_band, geo_world)
+	_box(Vector3(GEO_HW * 2.0 + 8.0, 2.0, L), Vector3(0, GEO_Y + GEO_H + 1.0, zc), agate, geo_world)
+	# end walls, so there's no seeing out
+	for zz in [z0, z0 + L]:
+		_box(Vector3(GEO_HW * 2.0 + 8.0, GEO_H + 4.0, 2.0), Vector3(0, GEO_Y + GEO_H * 0.5, zz), agate, geo_world)
+	# crystals all over the walls and ceiling, pointing in; thicker clumps every so often
+	var pts: Array = []
+	var step := 2.2 if lite else 1.4
+	var z := z0 + 4.0
+	while z < z0 + L - 4.0:
+		for s in [-1.0, 1.0]:
+			for j in 3:
+				var y := GEO_Y + randf_range(0.5, GEO_H - 0.5)
+				var at := Vector3(s * (GEO_HW + 1.9), y, z + randf_range(-0.7, 0.7))
+				var dir := Vector3(-s, randf_range(-0.4, 0.4), randf_range(-0.3, 0.3))
+				pts.append([at, dir, 0 if randf() < 0.5 else (1 if randf() < 0.75 else 2), randf_range(0.5, 1.3)])
+		for j in 2:
+			var at := Vector3(randf_range(-GEO_HW, GEO_HW), GEO_Y + GEO_H - 0.1, z + randf_range(-0.7, 0.7))
+			pts.append([at, Vector3(randf_range(-0.3, 0.3), -1.0, randf_range(-0.3, 0.3)), 0 if randf() < 0.6 else 1, randf_range(0.4, 1.1)])
+		z += step
+	_geo_crystals(geo_world, pts)
+	# a lamp that rides along with you (the crystals glow on their own on the lighter setting)
+	if not lite:
+		geo_lamp = OmniLight3D.new()
+		geo_lamp.light_color = Color(0.85, 0.72, 1.0)
+		geo_lamp.light_energy = 2.5
+		geo_lamp.omni_range = 30.0
+		geo_world.add_child(geo_lamp)
+	geo_world.visible = false
+
+# ---- what's in the cave
+func _geo_spawn() -> void:
+	while geo_next < bt + 140.0 and geo_next < GEO_LEN - 40.0:
+		var r := randf()
+		if health < max_hp() and randf() < 0.2:
+			_bike_kit(geo_next)
+		elif r < 0.22:
+			_geo_golem(geo_next)
+		elif r < 0.36:
+			_geo_cluster(geo_next)
+		elif r < 0.5:
+			_geo_drop(geo_next)
+		# the underworld's dangers, down here too
+		elif r < 0.62:
+			_geo_stalagmites(geo_next)
+		elif r < 0.74:
+			_geo_bridge(geo_next)
+		elif r < 0.88:
+			_geo_mole(geo_next)
+		else:
+			_geo_column(geo_next)
+		geo_next += randf_range(26.0, 42.0) * DIFF_GAP[difficulty]
+
+# a cluster of agate stalagmites across part of the trail: hop it
+func _geo_stalagmites(t: float) -> void:
+	var off := randf_range(-BIKE_HW + 1.5, BIKE_HW - 1.5)
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(off, t, GEO_Y)
+	var m := _mat(Color8(206, 196, 214), "strata", 0.8)
+	_mi(_cone(0.8, 1.4, 6), Vector3(0, 0.7, 0), m, n)
+	_mi(_cone(0.45, 0.9, 5), Vector3(0.7, 0.45, 0.2), m, n)
+	_mi(_cone(0.4, 0.8, 5), Vector3(-0.7, 0.4, -0.2), m, n)
+	_mi(_cone(0.35, 0.6, 5), Vector3(1.3, 0.3, 0.0), m, n)
+	var d := _bike_add("rock", n, t, off)
+	d.w = 3.0
+	d.hgt = 0.9
+
+# a low rock bridge right across the cave, fringed with crystal stalactites: hold DOWN to duck
+# low over the bars and ride under it
+func _geo_bridge(t: float) -> void:
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(0.0, t, GEO_Y)
+	var w := GEO_HW * 2.0 + 4.0
+	_box(Vector3(w, 2.4, 1.6), Vector3(0, GEO_BRIDGE + 1.2, 0), _mat(Color8(150, 136, 160), "strata", 0.3), n)
+	var pts: Array = []
+	for i in int(w / 0.6):
+		pts.append([Vector3(-w * 0.5 + 0.3 + i * 0.6, GEO_BRIDGE + 0.05, randf_range(-0.6, 0.6)), Vector3(randf_range(-0.2, 0.2), -1.0, 0.0), 0 if i % 2 else 1, randf_range(0.18, 0.3)])
+	_geo_crystals(n, pts)
+	var d := _bike_add("gbridge", n, t, 0.0)
+	d["said"] = false
+
+# one of the mole people steps out of the wall and shuffles across the trail as you come
+func _geo_mole(t: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var m := _mole_person(_bike_pos(s * (BIKE_HW + 1.5), t, GEO_Y), 1.0, geo_world)
+	var d := _bike_add("gmole", m, t, s * (BIKE_HW + 1.5))
+	d["side"] = s
+	d["go"] = false
+	d["v"] = randf_range(3.5, 5.0) * (0.9 + 0.1 * difficulty)
+	d["ph"] = 0.0
+
+# a stone column from floor to ceiling, thick with crystals: steer round it
+func _geo_column(t: float) -> void:
+	var off := randf_range(-BIKE_HW + 1.5, BIKE_HW - 1.5)
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(off, t, GEO_Y)
+	_column(n, Vector3.ZERO, GEO_H, _mat(Color8(176, 164, 186), "strata", 0.5))
+	var pts: Array = []
+	for i in 10:
+		var a := randf() * TAU
+		pts.append([Vector3(cos(a) * 0.7, randf_range(1.0, GEO_H - 1.0), sin(a) * 0.7), Vector3(cos(a), randf_range(-0.3, 0.3), sin(a)), 0 if i % 2 else 1, randf_range(0.3, 0.55)])
+	_geo_crystals(n, pts)
+	var d := _bike_add("rock", n, t, off)
+	d.w = 1.8
+	d.hgt = 99.0
+
+# a rock monster: a hulking golem of faceted magenta crystal - massive shoulders and forearms,
+# a small head sunk between the shoulders with glowing red eyes, crystal spikes bristling from
+# its back and shoulders - dragging a huge studded stone club. It stomps back and forth across
+# the trail and swings the club as you come. Too tall to hop: steer round it.
+func _geo_golem(t: float) -> void:
+	var off := randf_range(-BIKE_HW + 1.5, BIKE_HW - 1.5)
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(off, t, GEO_Y)
+	var mats := _geo_crystal_mats()
+	var cr: Material = mats[3]
+	var cr_dark: Material = mats[4]
+	var eye := _mat(Color8(255, 60, 40), "skin", 1.0, 3.5)
+	var stone := _mat(Color8(52, 50, 54), "strata", 0.8)
+	var iron := _mat(Color8(130, 132, 140), "metal", 1.0)
+	var body := Node3D.new()
+	n.add_child(body)
+	# legs: short thick columns of crystal
+	for s in [-1.0, 1.0]:
+		_mi(_rock_mesh(0.55), Vector3(s * 0.55, 0.45, 0), cr_dark, body).scale = Vector3(1.0, 1.3, 1.0)
+		_mi(_rock_mesh(0.5), Vector3(s * 0.55, 1.1, 0), cr, body)
+	# hips, belly and the huge chest, faceted
+	_mi(_rock_mesh(0.8), Vector3(0, 1.55, 0), cr_dark, body).scale = Vector3(1.3, 0.8, 1.0)
+	_mi(_rock_mesh(1.1), Vector3(0, 2.45, 0), cr, body).scale = Vector3(1.4, 1.0, 1.0)
+	# the head, low between the shoulders, glowing red eyes
+	_mi(_rock_mesh(0.42), Vector3(0, 3.15, -0.45), cr, body).scale = Vector3(1.0, 0.9, 1.1)
+	for s in [-1.0, 1.0]:
+		_mi(_ball(0.08, 6), Vector3(s * 0.15, 3.18, -0.85), eye, body, false)
+	# shoulders and arms: boulder shoulders, then massive forearms and fists
+	var arms: Array = []
+	for s in [-1.0, 1.0]:
+		_mi(_rock_mesh(0.75), Vector3(s * 1.35, 3.0, 0), cr, body).scale = Vector3(1.1, 1.0, 1.0)
+		var sh := Node3D.new()
+		sh.position = Vector3(s * 1.55, 2.8, 0)
+		body.add_child(sh)
+		_mi(_rock_mesh(0.5), Vector3(0, -0.55, 0), cr_dark, sh)
+		_mi(_rock_mesh(0.7), Vector3(0, -1.35, -0.1), cr, sh).scale = Vector3(1.0, 1.3, 1.0)
+		_mi(_rock_mesh(0.55), Vector3(0, -2.05, -0.15), cr_dark, sh)
+		arms.append(sh)
+	# the club, in the right fist: a long dark stone head bound with iron studs
+	var club := Node3D.new()
+	club.position = Vector3(0, -2.1, -0.2)
+	(arms[1] as Node3D).add_child(club)
+	var haft := _mi(_cyl(0.12, 1.6, 6), Vector3(0, 0, -0.5), stone, club)
+	haft.rotation.x = PI * 0.5
+	var head := _box(Vector3(0.7, 0.7, 1.6), Vector3(0, 0, -1.9), stone, club)
+	head.rotation.z = 0.2
+	for k in 3:
+		_box(Vector3(0.78, 0.12, 0.12), Vector3(0, 0, -1.3 - k * 0.55), iron, club)
+		for sg in [-1.0, 1.0]:
+			_mi(_cone(0.1, 0.25, 4), Vector3(sg * 0.42, 0.0, -1.5 - k * 0.55), iron, club).rotation.z = -sg * PI * 0.5
+	# crystal spikes bristling from the shoulders, back and head
+	var pts: Array = []
+	for i in 16:
+		var s := -1.0 if i % 2 == 0 else 1.0
+		var at := Vector3(s * randf_range(0.6, 1.7), randf_range(2.6, 3.5), randf_range(-0.1, 0.6))
+		pts.append([at, Vector3(s * randf_range(0.2, 0.8), 1.0, randf_range(0.0, 0.8)), 3 if i % 3 else 1, randf_range(0.3, 0.55)])
+	for i in 4:
+		pts.append([Vector3(randf_range(-0.25, 0.25), 3.4, -0.3), Vector3(randf_range(-0.3, 0.3), 1.0, 0.2), 3, randf_range(0.18, 0.3)])
+	_geo_crystals(body, pts)
+	var d := _bike_add("golem", n, t, off)
+	d.w = 2.6
+	d.hgt = 3.6
+	d["vx"] = (2.2 + 0.8 * difficulty) * (1.0 if randf() < 0.5 else -1.0)
+	d["body"] = body
+	d["arms"] = arms
+	d["roar"] = false
+
+# a cluster of amethyst jutting up from the floor: hop it or go round
+func _geo_cluster(t: float) -> void:
+	var off := randf_range(-BIKE_HW + 1.5, BIKE_HW - 1.5)
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(off, t, GEO_Y)
+	var pts: Array = []
+	for i in 9:
+		pts.append([Vector3(randf_range(-0.7, 0.7), 0.0, randf_range(-0.5, 0.5)), Vector3(randf_range(-0.5, 0.5), 1.0, randf_range(-0.5, 0.5)), 0 if randf() < 0.5 else 1, randf_range(0.35, 0.6)])
+	_geo_crystals(n, pts)
+	var d := _bike_add("rock", n, t, off)
+	d.w = 1.8
+	d.hgt = 0.9
+
+# a big crystal breaking off the ceiling as you come: a glowing mark shows where it'll land
+func _geo_drop(t: float) -> void:
+	var off := clampf(randf_range(-BIKE_HW + 1.0, BIKE_HW - 1.0), -BIKE_HW, BIKE_HW)
+	var n := Node3D.new()
+	geo_world.add_child(n)
+	n.position = _bike_pos(off, t, GEO_Y + GEO_H - 0.5)
+	_geo_crystals(n, [[Vector3.ZERO, Vector3.DOWN, 1, 1.3], [Vector3(0.4, 0, 0.2), Vector3(0.3, -1, 0), 0, 0.8], [Vector3(-0.4, 0, -0.2), Vector3(-0.3, -1, 0), 0, 0.8]])
+	var mk := _mi(_cyl(1.3, 0.02, 12), _bike_pos(off, t, GEO_Y + 0.03), _glow_mat(Color(0.75, 0.5, 1.0, 0.0)), geo_world, false)
+	var d := _bike_add("drop", n, t, off)
+	d.w = 1.8
+	d.hgt = 1.6
+	d["mk"] = mk
+	d["fall"] = false
+	d["vy"] = 0.0
+
+func _geo_things(dt: float, d: Dictionary) -> bool:
+	var n: Node3D = d.n
+	var rel_y: float = bpy - GEO_Y
+	match d.k:
+		"golem":
+			d.age += dt
+			d.off += d.vx * dt
+			if absf(d.off) > BIKE_HW - 0.5:
+				d.off = clampf(d.off, -BIKE_HW + 0.5, BIKE_HW - 0.5)
+				d.vx = -d.vx
+			n.position = _bike_pos(d.off, d.t0, GEO_Y)
+			n.rotation.y = PI * 0.5 * signf(-d.vx)
+			var step: float = sin(d.age * 6.0)
+			(d.body as Node3D).position.y = 0.12 * absf(step)
+			(d.arms[0] as Node3D).rotation.x = 0.6 * step
+			# the club arm: dragged along, then raised and slammed down as you come close
+			var near: float = clampf(1.0 - (d.t0 - bt) / 30.0, 0.0, 1.0)
+			var swing: float = -0.3 * step if near <= 0.0 else lerpf(-0.3 * step, 1.9 * sin(d.age * 3.0) - 0.4, near)
+			(d.arms[1] as Node3D).rotation.x = swing
+			if near > 0.0 and sin(d.age * 3.0) < -0.95 and sin((d.age - dt) * 3.0) >= -0.95:
+				_burst(n.position + Vector3(0, 0.3, 0), 10, Color8(190, 90, 170))
+				a_thumps.append([0.0, 0.8, 0.0])
+				shake = maxf(shake, 0.3)
+			if not d.roar and absf(d.t0 - bt) < 40.0:
+				d.roar = true
+				_say(["ROCK MONSTER!", "LOOK OUT!", "IT'S COMING ACROSS!"][randi() % 3])
+				cap_t = 1.4
+				a_thumps.append([0.0, 1.0, 0.0])
+			if fmod(d.age, 0.33) < dt and absf(d.t0 - bt) < 60.0:
+				a_thumps.append([0.0, 0.35, 0.0])
+			if not d.done and absf(bt - d.t0) < 1.2 and absf(bpx - d.off) < 1.5 and rel_y < d.hgt:
+				d.done = true
+				_bike_crash("A rock monster swatted you off the bike.")
+		"drop":
+			var mk: MeshInstance3D = d.mk
+			var ahead: float = d.t0 - bt
+			if not d.fall and ahead < 30.0:
+				d.fall = true
+				_burst(n.position, 10, Color8(200, 170, 240))
+			(mk.material_override as StandardMaterial3D).albedo_color.a = 0.55 * clampf(1.0 - ahead / 60.0, 0.0, 1.0) * (0.7 + 0.3 * sin(bike_t * 12.0))
+			if d.fall and n.position.y > GEO_Y + 0.4:
+				d.vy -= 26.0 * dt
+				n.position.y = maxf(GEO_Y + 0.4, n.position.y + d.vy * dt)
+				if n.position.y <= GEO_Y + 0.4:
+					_burst(n.position + Vector3(0, 0.3, 0), 18, Color8(210, 180, 250))
+					a_thumps.append([0.0, 0.9, 0.0])
+					shake = maxf(shake, 0.5)
+					mk.visible = false
+			var top: float = n.position.y - GEO_Y + 1.6
+			if not d.done and absf(bt - d.t0) < 1.0 and absf(bpx - d.off) < 1.2 and rel_y < top and rel_y + 1.8 > n.position.y - GEO_Y - 1.6:
+				d.done = true
+				_bike_crash("A falling crystal knocked you off.")
+		"gbridge":
+			var ahead: float = d.t0 - bt
+			if not d.said and ahead < 28.0:
+				d.said = true
+				_say("DUCK! (HOLD DOWN)")
+				cap_t = 1.4
+			if not d.done and absf(bt - d.t0) < 0.9 and (bike_duck < 0.6 or rel_y > 0.3):
+				d.done = true
+				_bike_crash("You hit a low rock bridge. Hold DOWN to duck under them.")
+		"gmole":
+			if not d.go and d.t0 - bt < 24.0:
+				d.go = true
+			if d.go:
+				d.ph += dt
+				d.off -= d.side * d.v * dt
+				var mp := _bike_pos(d.off, d.t0, GEO_Y)
+				mp.y += absf(sin(d.ph * 9.0)) * 0.08
+				n.position = mp
+				var fw := _bike_pos(d.off - d.side, d.t0, GEO_Y)
+				n.look_at(Vector3(fw.x, n.position.y, fw.z), Vector3.UP)
+				n.rotation.y += PI
+			if not d.done and absf(bt - d.t0) < 0.9 and absf(bpx - d.off) < 0.9 and rel_y < 1.6:
+				d.done = true
+				_bike_crash("A mole person stepped into your path. Steer around them.")
+		_:
+			return false
+	return true
+
+func _geo_update(dt: float) -> void:
+	# hold DOWN to crouch low over the bars (it also brakes a little)
+	var ducking: bool = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
+	bike_duck = move_toward(bike_duck, 1.0 if ducking else 0.0, dt * 6.0)
+	if geo_lamp != null:
+		geo_lamp.global_position = bike.global_position + Vector3(0, 4.0, 0)
+	if geo_said == 0 and bt > 60.0:
+		geo_said = 1
+		_say("ROCK MONSTERS!")
+		cap_t = 2.0
+	_geo_spawn()
+	if bt >= GEO_LEN and geo_fade < 0.0:
+		geo_fade = 0.0
+		geo_fade_in = false
+		a_hits.append([0.0, 4.0])
+		Input.vibrate_handheld(200)
+
+func _geo_atmosphere() -> void:
+	var fc := Color8(40, 20, 64)
+	env.fog_light_color = fc
+	env.fog_density = 0.025
+	sky_mat.sky_horizon_color = fc
+	sky_mat.ground_horizon_color = fc
+	sky_mat.sky_top_color = Color8(10, 4, 18).lerp(Color(1, 1, 1), flash * 0.4)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color8(150, 120, 200)
+	env.ambient_light_energy = 0.9 + flash * 0.9
+	sun.light_energy = 0.15
+
+
+# ---------------------------------------------------------------- secret level: Bigfoot's realm
+# Some drives (BF_CHANCE; every time in test builds), what looks like a safe way out of the
+# fire opens at the side of the road: a gap between two great green redwoods, a calm sunlit
+# lane beyond, no ash, no flames. Steer into it and you're in the old forest - Bigfoot's realm.
+# He doesn't want you there: he charges across the road at you, hurls boulders onto it and
+# throws down giant trees in your way. You burst back out onto the main road just before the
+# junction, and the drive goes on.
+# Runs on the car's rules: `bigfoot` swaps the road for a straight forest lane far away (BF_Y).
+# Test flags: --bigfoot (it appears almost at once), --inbigfoot (straight in)
+const BF_CHANCE := 0.3
+const BF_Y := -6000.0
+const BF_LEN := 900.0
+var bigfoot := false
+var bf_armed := false
+var bf_at := 0.0
+var bf_gate: Node3D = null
+var bf_t0 := 0.0
+var bf_side := 1.0
+var bf_up := -1.0               # time since the gate appeared
+var bf_world: Node3D = null
+var bf_fade := -1.0
+var bf_fade_in := true
+var bf_next := 0.0
+var bf_said := 0
+
+func _arm_bigfoot() -> void:
+	var args := OS.get_cmdline_user_args()
+	var test := "--bigfoot" in args or "--inbigfoot" in args or tour_force == "bigfoot"
+	bf_armed = test or (tour < 0 and (OS.is_debug_build() or randf() < BF_CHANCE))
+	bf_at = bt + (40.0 if test else randf_range(200.0, 500.0))
+	bf_up = -1.0
+	if bf_gate != null and is_instance_valid(bf_gate):
+		bf_gate.queue_free()
+	bf_gate = null
+
+func _bf_reset() -> void:
+	bigfoot = false
+	bf_armed = false
+	bf_fade = -1.0
+	if bf_world != null:
+		bf_world.visible = false
+	if bf_gate != null and is_instance_valid(bf_gate):
+		bf_gate.queue_free()
+	bf_gate = null
+
+# Bigfoot: a huge shaggy ape-man in long reddish-brown hair, a bare grey face with a heavy brow
+# and a beard, long arms. Returns the root; meta "legs"/"arms" hold the swinging limbs.
+func _bigfoot(parent: Node3D, sc: float, shade: int = 0, club: bool = false) -> Node3D:
+	var bf := Node3D.new()
+	parent.add_child(bf)
+	bf.scale = Vector3.ONE * sc
+	# Bigfoot himself is reddish-brown; his people are darker, greyer or more golden
+	var shades := [[Color8(112, 70, 40), Color8(140, 92, 54)], [Color8(62, 44, 34), Color8(84, 62, 48)], [Color8(96, 90, 84), Color8(122, 116, 108)], [Color8(140, 104, 56), Color8(170, 132, 80)]]
+	var sh0: Array = shades[shade % shades.size()]
+	var fur := _mat(sh0[0], "needles", 3.0)
+	var fur2 := _mat(sh0[1], "needles", 3.0)
+	var face := _mat(Color8(96, 92, 90), "skin", 2.0)
+	var eye := _mat(Color8(255, 210, 120), "skin", 1.0, 1.5)
+	var legs: Array = []
+	for s in [-1.0, 1.0]:
+		var hip := Node3D.new()
+		hip.position = Vector3(s * 0.28, 1.05, 0)
+		bf.add_child(hip)
+		_mi(_rock_mesh(0.3), Vector3(0, -0.3, 0), fur, hip).scale = Vector3(1.0, 1.4, 1.0)
+		_mi(_rock_mesh(0.24), Vector3(0, -0.8, 0.02), fur2, hip).scale = Vector3(1.0, 1.4, 1.0)
+		_box(Vector3(0.24, 0.1, 0.42), Vector3(0, -1.03, -0.1), face, hip)
+		legs.append(hip)
+	# the body: big shaggy torso, hairy chest, a pointed crown on the head
+	_mi(_rock_mesh(0.55), Vector3(0, 1.55, 0), fur, bf).scale = Vector3(1.15, 1.3, 0.85)
+	_mi(_rock_mesh(0.4), Vector3(0, 1.6, -0.25), fur2, bf).scale = Vector3(1.0, 1.2, 0.6)
+	_mi(_rock_mesh(0.3), Vector3(0, 2.35, -0.05), fur, bf).scale = Vector3(1.0, 1.25, 1.0)
+	_mi(_cone(0.18, 0.3, 5), Vector3(0, 2.68, 0.02), fur, bf)
+	_mi(_rock_mesh(0.16), Vector3(0, 2.32, -0.3), face, bf).scale = Vector3(1.1, 1.0, 0.6)
+	_mi(_rock_mesh(0.16), Vector3(0, 2.15, -0.28), fur2, bf).scale = Vector3(1.2, 0.9, 0.6)   # beard
+	_box(Vector3(0.36, 0.06, 0.1), Vector3(0, 2.42, -0.36), fur, bf)                         # brow
+	for s in [-1.0, 1.0]:
+		_mi(_ball(0.035, 5), Vector3(s * 0.08, 2.37, -0.4), eye, bf, false)
+	var arms: Array = []
+	for s in [-1.0, 1.0]:
+		var sh := Node3D.new()
+		sh.position = Vector3(s * 0.62, 2.0, 0)
+		bf.add_child(sh)
+		_mi(_rock_mesh(0.2), Vector3(0, -0.35, 0), fur, sh).scale = Vector3(1.0, 1.8, 1.0)
+		_mi(_rock_mesh(0.17), Vector3(0, -0.95, -0.05), fur2, sh).scale = Vector3(1.0, 1.8, 1.0)
+		_mi(_rock_mesh(0.13), Vector3(0, -1.35, -0.08), face, sh)
+		arms.append(sh)
+	if club:
+		# a heavy wooden club in the right hand, knotted and thicker at the end
+		var wood := _mat(Color8(92, 62, 40), "bark", 2.0)
+		var cl := Node3D.new()
+		cl.position = Vector3(0, -1.35, -0.1)
+		(arms[1] as Node3D).add_child(cl)
+		var shaft := _mi(_taper(0.07, 0.17, 1.5, 6), Vector3(0, 0, -0.75), wood, cl)
+		shaft.rotation.x = -PI * 0.5
+		_mi(_rock_mesh(0.22), Vector3(0, 0, -1.45), wood, cl)
+		_mi(_rock_mesh(0.12), Vector3(0.12, 0.08, -1.2), wood, cl)
+	bf.set_meta("legs", legs)
+	bf.set_meta("arms", arms)
+	return bf
+
+func _bf_animate(bf: Node3D, ph: float, k: float) -> void:
+	var legs: Array = bf.get_meta("legs")
+	var arms: Array = bf.get_meta("arms")
+	var sw := sin(ph) * k
+	(legs[0] as Node3D).rotation.x = 0.7 * sw
+	(legs[1] as Node3D).rotation.x = -0.7 * sw
+	(arms[0] as Node3D).rotation.x = -0.8 * sw
+	(arms[1] as Node3D).rotation.x = 0.8 * sw
+
+# ---- the gate: a calm green way out at the side of the burning road
+func _bf_gate_spawn() -> void:
+	bf_t0 = bt + 170.0
+	bf_side = 1.0 if randf() < 0.5 else -1.0
+	var off := bf_side * (CAR_HW + 4.0)
+	var g := _bike_h(off, bf_t0)
+	bf_gate = Node3D.new()
+	bike_world.add_child(bf_gate)
+	bf_gate.position = _bike_pos(off, bf_t0, g)
+	var c := _bike_pos(0.0, bf_t0 - 30.0, g)
+	bf_gate.look_at(Vector3(c.x, g, c.z), Vector3.UP)
+	var bark := _mat(Color8(120, 62, 42), "bark", 0.8)
+	var green := [_mat(Color8(52, 124, 60), "needles", 0.6), _mat(Color8(70, 146, 70), "needles", 0.6)]
+	for s in [-1.0, 1.0]:
+		_mi(_cyl(1.3, 34.0, 8), Vector3(s * 4.2, 17.0, 0), bark, bf_gate)
+		for k in 4:
+			_mi(_cone(4.5 - k * 0.8, 6.0, 7), Vector3(s * 4.2, 22.0 + k * 3.5, 0), green[k % 2], bf_gate, false)
+	# a grassy lane running back between them, lit by a shaft of sun
+	_box(Vector3(6.0, 0.1, 26.0), Vector3(0, 0.05, 12.0), _mat(Color8(98, 150, 72), "dirt", 0.4), bf_gate)
+	_mi(_cyl(3.2, 30.0, 8), Vector3(0, 15.0, 4.0), _glow_mat(Color(1.0, 0.95, 0.7, 0.12)), bf_gate, false)
+	for i in 8:
+		_mi(_cone(0.6, 1.2, 5), Vector3(randf_range(-2.5, 2.5), 0.6, randf_range(2.0, 24.0)), green[i % 2], bf_gate, false)
+	if not lite:
+		var gl := OmniLight3D.new()
+		gl.light_color = Color(1.0, 0.95, 0.75)
+		gl.light_energy = 2.0
+		gl.omni_range = 20.0
+		gl.position = Vector3(0, 6.0, 2.0)
+		bf_gate.add_child(gl)
+	bf_up = 0.0
+
+func _bf_gate_update(dt: float) -> void:
+	if bf_gate == null:
+		if bf_armed and bt >= bf_at:
+			bf_armed = false
+			_bf_gate_spawn()
+			if "--inbigfoot" in OS.get_cmdline_user_args():
+				_bf_enter()
+		return
+	bf_up += dt
+	if bf_up > 0.5 and bf_up - dt <= 0.5:
+		_say("A WAY OUT OF THE FIRE?")
+		cap_t = 2.5
+	if bf_up > 3.2 and bf_up - dt <= 3.2 and bt < bf_t0 - 30.0:
+		_say(("STEER RIGHT" if bf_side > 0.0 else "STEER LEFT") + " TO TAKE IT\nOR STAY ON THE ROAD")
+		cap_t = 2.5
+	if absf(bt - bf_t0) < 2.0 and bf_side * bpx > CAR_HW - 2.5:
+		_bf_enter()
+		return
+	if bt > bf_t0 + 60.0:
+		bf_gate.queue_free()
+		bf_gate = null
+
+func _bf_enter() -> void:
+	if bf_gate != null and is_instance_valid(bf_gate):
+		bf_gate.queue_free()
+	bf_gate = null
+	bf_fade = 0.0
+	bf_fade_in = true
+	a_hits.append([0.0, 2.0])
+
+func _bf_fade_update(dt: float) -> void:
+	if bf_fade < 0.0:
+		return
+	var was := bf_fade
+	bf_fade += dt
+	var col := Color(1, 1, 1) if bf_fade_in else Color(0, 0, 0)
+	if bf_fade < 0.5:
+		black_rect.color = Color(col.r, col.g, col.b, bf_fade / 0.5)
+	else:
+		if was < 0.5:
+			if bf_fade_in:
+				_bf_inside()
+			else:
+				_bf_outside()
+		black_rect.color = Color(col.r, col.g, col.b, maxf(0.0, 1.0 - (bf_fade - 0.6) / 0.8))
+	if bf_fade >= 1.4:
+		black_rect.color = Color(0, 0, 0, 0)
+		bf_fade = -1.0
+
+func _bf_clear_things() -> void:
+	for d in bthings:
+		if is_instance_valid(d.n):
+			d.n.queue_free()
+		if d.has("mk") and is_instance_valid(d.mk):
+			d.mk.queue_free()
+		if d.has("rock") and is_instance_valid(d.rock):
+			d.rock.queue_free()
+	bthings.clear()
+
+func _bf_inside() -> void:
+	_found("bigfoot")
+	bigfoot = true
+	bf_said = 0
+	if bf_world == null:
+		_build_bf_world()
+	bf_world.visible = true
+	_bf_clear_things()
+	bt = 0.0
+	bpx = 0.0
+	bvx = 0.0
+	bpy = BF_Y
+	bvy = 0.0
+	bf_next = 60.0
+	health = mini(health + 1, max_hp())
+	invuln = 1.5
+	_bike_place()
+	_say("THE OLD FOREST...")
+	cap_t = 2.5
+
+func _bf_outside() -> void:
+	bigfoot = false
+	if bf_world != null:
+		bf_world.visible = false
+	_bf_clear_things()
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	# back out on the main road, a little way before the junction
+	bt = J_T - 460.0
+	bpx = 0.0
+	bvx = 0.0
+	bpy = _bike_h(0.0, bt)
+	bvy = 0.0
+	cnext = bt + 80.0
+	bkit_next = bt + 120.0
+	invuln = 1.5
+	_bike_place()
+	_say("YOU ESCAPED BIGFOOT!")
+	cap_t = 2.5
+	a_thumps.append([0.0, 1.4, 0.0])
+
+# ---- the realm: a straight dirt lane through giant redwoods, ferns and fog
+func _build_bf_world() -> void:
+	bf_world = Node3D.new()
+	sky_root.add_child(bf_world)
+	var L := BF_LEN + 200.0
+	var z0 := LAND_Z - 60.0
+	var zc := z0 + L * 0.5
+	_box(Vector3(300.0, 1.0, L), Vector3(0, BF_Y - 0.5, zc), _mat(Color8(58, 74, 44), "dirt", 0.2), bf_world)
+	_box(Vector3(CAR_HW * 2.0 + 2.0, 0.1, L), Vector3(0, BF_Y + 0.02, zc), _mat(Color8(112, 88, 62), "dirt", 0.3), bf_world)
+	# the redwoods: trunks as one MultiMesh, crowns as another
+	var trunk := CylinderMesh.new()
+	trunk.top_radius = 0.7
+	trunk.bottom_radius = 1.0
+	trunk.height = 1.0
+	trunk.radial_segments = 7
+	trunk.rings = 1
+	var crown := CylinderMesh.new()
+	crown.top_radius = 0.0
+	crown.bottom_radius = 1.0
+	crown.height = 1.0
+	crown.radial_segments = 7
+	crown.rings = 1
+	var fern := CylinderMesh.new()
+	fern.top_radius = 0.0
+	fern.bottom_radius = 1.0
+	fern.height = 1.0
+	fern.radial_segments = 5
+	fern.rings = 1
+	var tt: Array = []
+	var ct: Array = []
+	var ft: Array = []
+	var z := z0
+	while z < z0 + L:
+		for s in [-1.0, 1.0]:
+			for j in (2 if lite else 4):
+				var x: float = s * (CAR_HW + 3.0 + j * randf_range(6.0, 10.0) + randf_range(0.0, 4.0))
+				var r := randf_range(1.2, 2.6)
+				var h := randf_range(45.0, 70.0)
+				tt.append(Transform3D(Basis().scaled(Vector3(r, h, r)), Vector3(x, BF_Y + h * 0.5, z + randf_range(-3.0, 3.0))))
+				ct.append(Transform3D(Basis().scaled(Vector3(r * 3.5, 16.0, r * 3.5)), Vector3(x, BF_Y + h - 4.0, z)))
+			for j in (2 if lite else 4):
+				var fx: float = s * (CAR_HW + randf_range(0.5, 12.0))
+				var fs := randf_range(0.6, 1.4)
+				ft.append(Transform3D(Basis().scaled(Vector3(fs * 1.4, fs, fs * 1.4)), Vector3(fx, BF_Y + fs * 0.5, z + randf_range(-4.0, 4.0))))
+		z += randf_range(9.0, 13.0)
+	var sets := [[trunk, tt, _mat(Color8(128, 64, 44), "bark", 0.5)], [crown, ct, _mat(Color8(40, 92, 52), "needles", 0.3)], [fern, ft, _mat(Color8(70, 132, 60), "needles", 1.0)]]
+	for sset in sets:
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.mesh = sset[0]
+		mm.instance_count = (sset[1] as Array).size()
+		for i in mm.instance_count:
+			mm.set_instance_transform(i, sset[1][i])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = mm
+		mmi.material_override = sset[2]
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		bf_world.add_child(mmi)
+	bf_world.visible = false
+
+# ---- what Bigfoot throws at you
+func _bf_spawn() -> void:
+	while bf_next < bt + 220.0 and bf_next < BF_LEN - 60.0:
+		var r := randf()
+		if health < max_hp() and randf() < 0.15:
+			_bike_kit(bf_next)
+		elif r < 0.28:
+			_bf_charge(bf_next)
+		elif r < 0.5:
+			_bf_throw(bf_next)
+		elif r < 0.78:
+			_bf_club(bf_next)
+			# sometimes his people line both sides of the road
+			if randf() < 0.4:
+				_bf_club(bf_next + randf_range(14.0, 22.0))
+		else:
+			_bf_log(bf_next)
+		bf_next += randf_range(55.0, 80.0) * DIFF_GAP[difficulty]
+
+# he bursts out of the trees and charges across the road at you
+func _bf_charge(t: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var root := Node3D.new()
+	bf_world.add_child(root)
+	var off := s * (CAR_HW + 5.0)
+	root.position = _bike_pos(off, t, BF_Y)
+	var b := _bigfoot(root, 1.6, randi() % 4, randf() < 0.6)
+	var d := _bike_add("bfrun", root, t, off)
+	d["side"] = s
+	d["go"] = false
+	d["v"] = 9.0 + 1.5 * difficulty
+	d["ph"] = 0.0
+	d["bf"] = b
+	d["roar"] = false
+
+# he stands at the roadside and heaves a boulder onto the road: a ring shows where it lands
+func _bf_throw(t: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var root := Node3D.new()
+	bf_world.add_child(root)
+	var off := s * (CAR_HW + 3.5)
+	root.position = _bike_pos(off, t + 15.0, BF_Y)
+	var face := _bike_pos(0.0, t, BF_Y)
+	root.look_at(Vector3(face.x, BF_Y, face.z), Vector3.UP)
+	var b := _bigfoot(root, 1.6, randi() % 4)
+	var to_off := randf_range(-CAR_HW + 2.0, CAR_HW - 2.0)
+	var mk := _mi(_cyl(2.4, 0.04, 16), _bike_pos(to_off, t, BF_Y + 0.08), _nofog(Color(1.0, 0.2, 0.1, 0.0)), bf_world, false)
+	var rock := Node3D.new()
+	bf_world.add_child(rock)
+	_mi(_rock_mesh(1.6), Vector3.ZERO, _mat(Color8(110, 104, 98), "noise", 1.0), rock)
+	rock.visible = false
+	var d := _bike_add("bfthrow", root, t, to_off)
+	d["bf"] = b
+	d["mk"] = mk
+	d["rock"] = rock
+	d["phase"] = 0
+	d["ft"] = 0.0
+	d["from"] = Vector3.ZERO
+
+# one of his people waiting at the edge of the road, swinging a club out across it as you
+# pass: keep to the far side
+func _bf_club(t: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var root := Node3D.new()
+	bf_world.add_child(root)
+	var off := s * (CAR_HW + 0.5)
+	root.position = _bike_pos(off, t, BF_Y)
+	var face := _bike_pos(0.0, t, BF_Y)
+	root.look_at(Vector3(face.x, BF_Y, face.z), Vector3.UP)
+	var b := _bigfoot(root, 1.6, 1 + randi() % 3, true)
+	var d := _bike_add("bfclub", root, t, off)
+	d["side"] = s
+	d["bf"] = b
+	d["ph"] = randf() * TAU
+	d["said"] = false
+
+# a giant redwood he's pushed over, lying across most of the road: steer through the gap
+func _bf_log(t: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var n := Node3D.new()
+	bf_world.add_child(n)
+	var reach := CAR_HW * 2.0 * randf_range(0.55, 0.7)
+	var c_off := s * (CAR_HW - reach * 0.5)
+	n.position = _bike_pos(c_off, t, BF_Y)
+	var lg := _mi(_cyl(1.0, reach + 8.0, 8), Vector3(s * 4.0, 1.0, 0), _mat(Color8(128, 64, 44), "bark", 0.5), n)
+	lg.rotation.z = PI * 0.5
+	for k in 3:
+		_mi(_cone(1.6, 3.0, 6), Vector3(-s * (reach * 0.5 - 0.5 - k * 1.5), 1.2, randf_range(-1.0, 1.0)), _mat(Color8(40, 92, 52), "needles", 0.5), n, false).rotation.z = s * PI * 0.5
+	var d := _bike_add("rock", n, t, c_off)
+	d.w = reach
+	d.hgt = 99.0
+	d["why"] = "You drove into a tree Bigfoot pushed across the road."
+
+func _bf_things(dt: float, d: Dictionary) -> void:
+	var n: Node3D = d.n
+	match d.k:
+		"bfclub":
+			# the club swings in great arcs across the road; faster as you come
+			var ahead: float = d.t0 - bt
+			d.ph += dt * (2.5 if ahead > 40.0 else 4.5)
+			var arms: Array = (d.bf as Node3D).get_meta("arms")
+			(arms[1] as Node3D).rotation = Vector3(0.9 + 0.5 * sin(d.ph), 0.0, -1.2 * sin(d.ph))
+			(arms[0] as Node3D).rotation.x = 0.3 * sin(d.ph * 0.5)
+			if not d.said and ahead < 50.0:
+				d.said = true
+				_say(["CLUBS!", "HIS PEOPLE!", "KEEP AWAY FROM THE EDGE!"][randi() % 3])
+				cap_t = 1.3
+				a_thumps.append([0.0, 0.8, 0.0])
+			if not d.done and absf(bt - d.t0) < 1.8 and d.side * bpx > CAR_HW - 5.0:
+				d.done = true
+				shake = 1.3
+				_bike_crash("One of Bigfoot's people clubbed your car.")
+		"bfrun":
+			if not d.go and d.t0 - bt < 45.0:
+				d.go = true
+			if not d.roar and d.t0 - bt < 70.0:
+				d.roar = true
+				_say(["BIGFOOT!", "HE'S COMING FOR YOU!", "LOOK OUT!"][randi() % 3])
+				cap_t = 1.5
+				a_thumps.append([0.0, 1.4, 0.0])
+				Input.vibrate_handheld(200)
+			if d.go:
+				d.ph += dt * 9.0
+				d.off -= d.side * d.v * dt
+				n.position = _bike_pos(d.off, d.t0, BF_Y + absf(sin(d.ph)) * 0.15)
+				var fw := _bike_pos(d.off - d.side, d.t0, BF_Y)
+				n.look_at(Vector3(fw.x, n.position.y, fw.z), Vector3.UP)
+				_bf_animate(d.bf, d.ph, 1.0)
+				if fmod(d.ph, PI) < dt * 9.0 and absf(d.t0 - bt) < 60.0:
+					a_thumps.append([0.0, 0.5, 0.0])
+			if not d.done and absf(bt - d.t0) < 2.0 and absf(bpx - d.off) < 2.2:
+				d.done = true
+				shake = 1.5
+				_bike_crash("Bigfoot slammed into your car.")
+		"bfthrow":
+			var mk: MeshInstance3D = d.mk
+			var rock: Node3D = d.rock
+			var ahead: float = d.t0 - bt
+			(mk.material_override as StandardMaterial3D).albedo_color.a = 0.45 * clampf(1.0 - ahead / 90.0, 0.0, 1.0) if d.phase < 2 else 0.0
+			if d.phase == 0:
+				# winding up: arms raised over his head with the boulder
+				_bf_animate(d.bf, 0.0, 0.0)
+				var arms: Array = (d.bf as Node3D).get_meta("arms")
+				for a in arms:
+					(a as Node3D).rotation.x = lerpf(0.0, PI * 0.9, clampf(1.0 - (ahead - 55.0) / 20.0, 0.0, 1.0))
+				if ahead < 55.0:
+					d.phase = 1
+					d.ft = 0.0
+					d.from = n.global_position + Vector3(0, 6.0, 0)
+					rock.visible = true
+					_say("BOULDER!")
+					cap_t = 1.2
+			elif d.phase == 1:
+				d.ft += dt
+				var k: float = clampf(d.ft / 1.1, 0.0, 1.0)
+				var to := _bike_pos(d.off, d.t0, BF_Y + 1.4)
+				var p: Vector3 = (d.from as Vector3).lerp(to, k)
+				p.y += sin(k * PI) * 8.0
+				rock.global_position = p
+				rock.rotation += Vector3(4.0, 3.0, 0.0) * dt
+				var arms2: Array = (d.bf as Node3D).get_meta("arms")
+				for a in arms2:
+					(a as Node3D).rotation.x = lerpf(PI * 0.9, -0.6, minf(1.0, d.ft * 4.0))
+				if k >= 1.0:
+					d.phase = 2
+					shake = maxf(shake, 0.8)
+					a_thumps.append([0.0, 1.2, 0.0])
+					_burst(to, 20, Color8(120, 100, 80))
+					if absf(bt - d.t0) < 3.0 and absf(bpx - d.off) < 2.6:
+						d.done = true
+						_bike_crash("A boulder Bigfoot threw landed on your car.")
+			elif not d.done and absf(bt - d.t0) < 2.0 and absf(bpx - d.off) < 2.4:
+				d.done = true
+				_bike_crash("You hit a boulder Bigfoot threw onto the road.")
+
+func _bf_update(dt: float) -> void:
+	if bf_said == 0 and bt > 40.0:
+		bf_said = 1
+		_say("SOMETHING'S IN THE TREES...")
+		cap_t = 2.2
+		a_thumps.append([0.0, 1.0, 0.0])
+	elif bf_said == 1 and bt > 90.0:
+		bf_said = 2
+		_say("IT'S BIGFOOT - AND HE'S ANGRY!")
+		cap_t = 2.5
+	_bf_spawn()
+	if bt >= BF_LEN and bf_fade < 0.0:
+		bf_fade = 0.0
+		bf_fade_in = false
+
+func _bf_atmosphere() -> void:
+	var fc := Color8(96, 118, 98)
+	env.fog_light_color = fc
+	env.fog_density = 0.02
+	sky_mat.sky_horizon_color = fc
+	sky_mat.ground_horizon_color = fc
+	sky_mat.sky_top_color = Color8(60, 84, 70).lerp(Color(1, 1, 1), flash * 0.4)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color8(170, 190, 160)
+	env.ambient_light_energy = 0.9 + flash * 0.9
+	sun.light_color = Color(1.0, 0.95, 0.85)
+	sun.light_energy = 0.8
+
+
+# ---------------------------------------------------------------- the alternate ending: the rainbow bridge
+# Find every secret in one run - the underworld, the deep, space, the geode and Bigfoot's
+# realm - and the road home doesn't fork. It turns into the Bifrost, the burning rainbow bridge
+# of the Norse myths: you drive up it, winding between towering black spires under a sky full of
+# shooting stars and northern lights, to the gates of Asgard at the top. No choice: it always
+# happens. Test flag: --rainbow (straight onto the bridge)
+const SECRETS := ["under", "deep", "space", "geode", "bigfoot"]
+const RB_Y := -12000.0
+const RB_LEN := 560.0
+const RB_V := 22.0
+var found := {}                 # the secrets found this run
+var rb_on := false              # the road is turning into the bridge
+var rb_world: Node3D = null
+var rb_t := 0.0
+var rb_s := 0.0                 # how far up the bridge
+var rb_streaks: Array = []      # [node, velocity, age]
+var rb_streak_t := 0.0
+var rb_fam: Array = []           # your family, huddled at the house
+var rb_home: Node3D = null       # the house far out on its rock
+var rb_tents: Array = []         # [segments, phase]: the tentacles hanging off its face
+var rb_grab: Array = []          # [segments, suckers, phase]: the tentacles that take the house
+
+func _found(k: String) -> void:
+	found[k] = true
+
+func found_all() -> bool:
+	for k in SECRETS:
+		if not found.has(k):
+			return false
+	return true
+
+# the bridge's centre line: winding and climbing toward the gates
+func _rb_p(s: float) -> Vector3:
+	return Vector3(26.0 * sin(s * 0.007) + 8.0 * sin(s * 0.019), RB_Y + s * 0.2, -s)
+
+func _build_rb_world() -> void:
+	rb_world = Node3D.new()
+	world.add_child(rb_world)
+	# the bridge: seven bands of colour side by side, red on the left through violet on the right,
+	# slightly glowing, with a dark rocky edge underneath
+	var cols := [Color8(255, 40, 60), Color8(255, 140, 30), Color8(255, 230, 40), Color8(60, 220, 90), Color8(40, 200, 230), Color8(70, 100, 255), Color8(170, 70, 255)]
+	var W := 16.0
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var step := 4.0
+	var s := -40.0
+	while s < RB_LEN + 120.0:
+		var a := _rb_p(s)
+		var b := _rb_p(s + step)
+		var ra := (_rb_p(s + 1.0) - a).normalized().cross(Vector3.UP).normalized()
+		var rbv := (_rb_p(s + step + 1.0) - b).normalized().cross(Vector3.UP).normalized()
+		for k in 7:
+			var u0 := -W * 0.5 + W * k / 7.0
+			var u1 := -W * 0.5 + W * (k + 1) / 7.0
+			# the colours shimmer a little along the length
+			var c: Color = (cols[k] as Color).lerp(Color(1, 1, 1), 0.12 * (0.5 + 0.5 * sin(s * 0.09 + k)))
+			st.set_color(c)
+			var q := [a + ra * u0, a + ra * u1, b + rbv * u1, b + rbv * u0]
+			for idx in [0, 2, 1, 0, 3, 2]:
+				st.add_vertex(q[idx])
+		s += step
+	var bm := StandardMaterial3D.new()
+	bm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	bm.vertex_color_use_as_albedo = true
+	bm.cull_mode = BaseMaterial3D.CULL_DISABLED
+	bm.disable_fog = true
+	var bridge := MeshInstance3D.new()
+	bridge.mesh = st.commit()
+	bridge.material_override = bm
+	rb_world.add_child(bridge)
+	# the black spires: a forest of tall jagged pillars rising from far below on both sides,
+	# crowding in to a castle-like cluster round the gates at the top
+	var spire := CylinderMesh.new()
+	spire.top_radius = 0.0
+	spire.bottom_radius = 1.0
+	spire.height = 1.0
+	spire.radial_segments = 6
+	spire.rings = 1
+	var xs: Array = []
+	s = 0.0
+	while s < RB_LEN * 0.65:
+		var c := _rb_p(s)
+		for sg in [-1.0, 1.0]:
+			for j in (2 if lite else 3):
+				var x: float = sg * randf_range(14.0, 60.0 + j * 30.0)
+				var h := randf_range(60.0, 140.0)
+				var r := randf_range(4.0, 11.0)
+				xs.append(Transform3D(Basis().scaled(Vector3(r, h, r)), Vector3(c.x + x, c.y - 70.0 + h * 0.5 + randf_range(-10.0, 25.0), c.z + randf_range(-10.0, 10.0))))
+		s += randf_range(18.0, 28.0)
+	var top := _rb_p(RB_LEN + 40.0)
+	for i in 0:   # (the spires stop short of the city)
+		var a2 := randf() * TAU
+		var d2 := randf_range(10.0, 40.0)
+		var h2 := randf_range(50.0, 120.0)
+		xs.append(Transform3D(Basis().scaled(Vector3(randf_range(3.0, 7.0), h2, randf_range(3.0, 7.0))), Vector3(top.x + cos(a2) * d2, top.y + h2 * 0.5 - 8.0, top.z - 20.0 + sin(a2) * d2 * 0.6)))
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = spire
+	mm.instance_count = xs.size()
+	for i in xs.size():
+		mm.set_instance_transform(i, xs[i])
+	var mmi := MultiMeshInstance3D.new()
+	mmi.multimesh = mm
+	mmi.material_override = _mat(Color8(34, 36, 44), "strata", 0.05)
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rb_world.add_child(mmi)
+	# Asgard at the end of the bridge: a golden city on a great floating disc of land, a waterfall
+	# pouring off its rim into space, golden halls and domes, and one tall spire in the middle
+	var city := Node3D.new()
+	var edge := _rb_p(RB_LEN)
+	var R := 260.0
+	city.position = edge + Vector3(R + 160.0, -2.0, -R * 0.6)   # off to the right: the road runs out at the void
+	city.name = "city"
+	rb_world.add_child(city)
+	_mi(_cyl(R, 6.0, 40), Vector3(0, -3.0, 0), _mat(Color8(196, 214, 232), "strata", 0.02, 0.3), city, false)
+	var underside := _mi(_cone(R, R * 0.55, 20), Vector3(0, -6.0 - R * 0.275, 0), _mat(Color8(70, 60, 58), "strata", 0.02), city, false)
+	underside.rotation.x = PI
+	var falls := _mi(_cyl(R * 1.01, 40.0, 40), Vector3(0, -24.0, 0), _glow_mat(Color(0.75, 0.88, 1.0, 0.25)), city, false)
+	falls.scale = Vector3(1.0, 1.0, 1.0)
+	var gold := _mat(Color8(255, 204, 110), "metal", 0.3, 1.5)
+	var gold2 := _mat(Color8(236, 176, 90), "metal", 0.3, 1.1)
+	# the great spire
+	_mi(_cyl(12.0, 200.0, 8), Vector3(0, 100.0, 0), gold, city, false)
+	_mi(_cone(12.0, 90.0, 8), Vector3(0, 245.0, 0), gold, city, false)
+	_mi(_ball(6.0, 8), Vector3(0, 292.0, 0), _mat(Color8(255, 240, 200), "skin", 1.0, 3.0), city, false)
+	# halls, towers and domes spread round it, smaller toward the rim
+	for i in (60 if lite else 120):
+		var a := randf() * TAU
+		var d := sqrt(randf()) * R * 0.8 + 20.0
+		var p := Vector3(cos(a) * d, 0.0, sin(a) * d)
+		var h := randf_range(25.0, 95.0) * (1.0 - d / R * 0.6)
+		var w := randf_range(9.0, 22.0)
+		var k := randi() % 3
+		var m: Material = gold if i % 2 else gold2
+		if k == 0:
+			_mi(_cyl(w * 0.5, h, 6), p + Vector3(0, h * 0.5, 0), m, city, false)
+			_mi(_cone(w * 0.55, h * 0.4, 6), p + Vector3(0, h + h * 0.2, 0), m, city, false)
+		elif k == 1:
+			_box(Vector3(w, h * 0.5, w * 0.7), p + Vector3(0, h * 0.25, 0), m, city)
+			_mi(_ball(w * 0.45, 8, true), p + Vector3(0, h * 0.5, 0), m, city, false)
+		else:
+			_box(Vector3(w * 0.6, h, w * 0.6), p + Vector3(0, h * 0.5, 0), m, city)
+	# a soft golden glow over the city
+	_mi(_soft_ball(Color(1.0, 0.85, 0.55, 0.25)), Vector3(0, 40.0, 0), null, city, false).scale = Vector3(R * 1.1, 70.0, R * 1.1)
+	# far beyond the end of the road, out over the void with no way across: what looks like your
+	# house, alone on a small floating rock, warm light in the windows. Behind it hangs the black
+	# hole - the one Cthulhu dragged your family into.
+	var home := Node3D.new()
+	var hp := _rb_p(RB_LEN) + Vector3(-460.0, 320.0, -1400.0)   # high above the city, off to the left
+	home.position = hp
+	home.name = "home"
+	rb_home = home
+	rb_world.add_child(home)
+	var hl := _rb_p(RB_LEN)
+	home.look_at(Vector3(hl.x, hp.y, hl.z), Vector3.UP)
+	home.scale = Vector3.ONE * 4.0
+	_build_cape_cod(home)
+	# the rock it sits on: a grassy top and a jagged underside trailing off into nothing
+	_mi(_cyl(16.0, 1.0, 16), Vector3(0, -0.5, 0), _mat(Color8(78, 130, 58), "needles", 0.5), home, false)
+	var rk := _mi(_cone(16.0, 24.0, 9), Vector3(0, -13.0, 0), _mat(Color8(60, 54, 58), "strata", 0.1), home, false)
+	rk.rotation.x = PI
+	if not lite:
+		var hlamp := OmniLight3D.new()
+		hlamp.light_color = Color(1.0, 0.8, 0.5)
+		hlamp.light_energy = 3.0
+		hlamp.omni_range = 25.0
+		hlamp.position = Vector3(0, 4.0, -8.0)
+		home.add_child(hlamp)
+	# your family, out in front of the house, huddled together and holding on to each other
+	rb_fam = []
+	var hug := [[0, 1.0, 0.0], [1, 0.95, 2.1], [2, 0.62, 4.2]]
+	for hg in hug:
+		var ang: float = hg[2]
+		var made: Array = _make_person(home, Vector3(sin(ang) * 0.34, 0.0, -11.5 + cos(ang) * 0.34), hg[1], hg[0])   # out by the front gate, on the grass
+		var body: Node3D = made[0]
+		body.rotation.y = ang            # each facing the middle of the huddle
+		var arms: Array = made[1]
+		for i in arms.size():
+			var sx := -1.0 if i == 0 else 1.0
+			(arms[i] as Node3D).rotation = Vector3(1.2, 0.0, -sx * 0.7)   # wrapped round the others
+		rb_fam.append(body)
+	# Cthulhu: in the black hole's shadow behind the house, a vast face in the black hole's own
+	# violets - a tall wrinkled cranium, heavy brow ridges over deep sockets with glowing slit
+	# eyes, cheek folds, a thick mass of tentacles hanging from the face with pale suckers, and
+	# great ragged wings spread wide behind it.
+	var cf := Node3D.new()
+	var cfp := hp + (hp - hl).normalized() * 640.0 + Vector3(0, 40.0, 0)
+	cf.position = cfp
+	rb_world.add_child(cf)
+	cf.look_at(hl, Vector3.UP)
+	cf.scale = Vector3.ONE * 3.2
+	var cmats: Array = []
+	# a shared wrinkled, pitted skin: a noise bump map wrapped over every part (box-projected so
+	# it doesn't stretch), and a mottled colour map of blotches and veins
+	var bump_noise := FastNoiseLite.new()
+	bump_noise.noise_type = FastNoiseLite.TYPE_CELLULAR
+	bump_noise.frequency = 0.045
+	bump_noise.fractal_octaves = 3
+	var bump := NoiseTexture2D.new()
+	bump.width = 256
+	bump.height = 256
+	bump.seamless = true
+	bump.as_normal_map = true
+	bump.bump_strength = 14.0
+	bump.noise = bump_noise
+	var mott_noise := FastNoiseLite.new()
+	mott_noise.frequency = 0.02
+	mott_noise.fractal_octaves = 4
+	var mott := NoiseTexture2D.new()
+	mott.width = 256
+	mott.height = 256
+	mott.seamless = true
+	mott.noise = mott_noise
+	for c in [Color(0.2, 0.08, 0.28), Color(0.3, 0.12, 0.4), Color(0.08, 0.02, 0.12), Color(0.42, 0.2, 0.52)]:
+		# rough, leathery skin - not glossy - with a faint inner glow so it never goes fully
+		# black, and a cold violet rim light along every edge
+		var m := StandardMaterial3D.new()
+		m.albedo_color = c * 1.6
+		m.albedo_texture = mott
+		m.roughness = 0.92
+		m.metallic_specular = 0.15
+		m.normal_enabled = true
+		m.normal_texture = bump
+		m.normal_scale = 1.6
+		m.uv1_triplanar = true
+		m.uv1_scale = Vector3.ONE * 0.12
+		m.emission_enabled = true
+		m.emission = c * 0.45
+		m.rim_enabled = true
+		m.rim = 0.8
+		m.rim_tint = 0.3
+		m.disable_fog = true
+		cmats.append(m)
+	var skin: Material = cmats[0]
+	var skin2: Material = cmats[1]
+	var crev: Material = cmats[2]
+	var hi: Material = cmats[3]
+	# the cranium, tall and bulbous, swept back
+	var dome := _mi(_ball(1.0, 20), Vector3(0, 16.0, 6.0), skin, cf, false)
+	dome.scale = Vector3(21.0, 28.0, 20.0)
+	# brain-like lobes and folds all over it, with dark grooves between
+	for k in (36 if lite else 60):
+		var az := randf_range(-1.3, 1.3)
+		var el := randf_range(-0.2, 1.3)
+		var dirv := Vector3(sin(az) * cos(el), sin(el), -cos(az) * cos(el) * 0.6 + 0.4)
+		var at := Vector3(0, 16.0, 6.0) + Vector3(dirv.x * 20.0, dirv.y * 26.0, dirv.z * 18.0)
+		var lb := _mi(_ball(1.0, 8), at, hi if k % 3 == 0 else skin2, cf, false)
+		lb.scale = Vector3(randf_range(3.0, 6.0), randf_range(1.6, 3.0), randf_range(2.5, 4.0))
+		lb.look_at_from_position(cf.to_global(at), cf.to_global(at + dirv), Vector3.UP if absf(dirv.y) < 0.95 else Vector3.RIGHT)
+	for k in 7:
+		var gr := _box(Vector3(0.6, 1.0, 1.0), Vector3(randf_range(-12.0, 12.0), randf_range(18.0, 36.0), -6.0 + randf_range(0.0, 3.0)), crev, cf)
+		gr.scale = Vector3(1.0, randf_range(8.0, 14.0), 1.0)
+		gr.rotation.z = randf_range(-0.5, 0.5)
+	# the face: a heavy brow ridge, deep sockets, cheek folds
+	var face := _mi(_ball(1.0, 14), Vector3(0, 4.0, -8.0), skin2, cf, false)
+	face.scale = Vector3(17.0, 11.0, 9.0)
+	for es in [-1.0, 1.0]:
+		var brow := _mi(_ball(1.0, 10), Vector3(es * 7.5, 10.5, -14.5), hi, cf, false)
+		brow.scale = Vector3(7.5, 2.6, 3.0)
+		brow.rotation.z = -es * 0.35
+		var sock := _mi(_ball(1.0, 10), Vector3(es * 7.0, 7.0, -14.8), crev, cf, false)
+		sock.scale = Vector3(5.0, 3.0, 1.6)
+		var cheek := _mi(_ball(1.0, 10), Vector3(es * 10.5, 1.5, -12.5), skin, cf, false)
+		cheek.scale = Vector3(5.0, 6.0, 4.0)
+		for f in 3:
+			var fold := _mi(_ball(1.0, 8), Vector3(es * (6.0 + f * 2.0), 3.5 - f * 1.2, -15.5), crev, cf, false)
+			fold.scale = Vector3(2.6, 0.5, 0.8)
+			fold.rotation.z = es * 0.5
+	var eye := _unshaded(Color(1.0, 0.85, 1.0, 1.0))   # white-hot at the core
+	eye.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	eye.disable_fog = true
+	var pupil := _unshaded(Color(0.02, 0.0, 0.04, 1.0))
+	pupil.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	pupil.disable_fog = true
+	for es in [-1.0, 1.0]:
+		var e := _mi(_ball(1.0, 12), Vector3(es * 7.0, 7.0, -15.6), eye, cf, false)
+		e.scale = Vector3(3.6, 1.5, 1.0)
+		var pp := _mi(_ball(1.0, 8), Vector3(es * 7.0, 7.0, -16.4), pupil, cf, false)
+		pp.scale = Vector3(0.45, 1.3, 0.3)
+		_mi(_soft_ball(Color(0.9, 0.3, 1.0, 0.6)), Vector3(es * 7.0, 7.0, -16.8), null, cf, false).scale = Vector3(14.0, 8.0, 3.0)
+	# the tentacle beard: two layers, thick and curling, pale suckers on the inner faces
+	var suck := _unshaded(Color(0.55, 0.38, 0.62, 1.0))
+	suck.transparency = BaseMaterial3D.TRANSPARENCY_DISABLED
+	suck.disable_fog = true
+	rb_tents = []
+	var tent_n := 9 if lite else 14
+	for i in tent_n:
+		var u := float(i) / (tent_n - 1)
+		var root := Node3D.new()
+		var front := i % 2 == 0
+		root.position = Vector3(lerpf(-14.0, 14.0, u), -1.0 + absf(u - 0.5) * 4.0, (-13.5 if front else -10.5) + absf(u - 0.5) * 3.0)
+		cf.add_child(root)
+		# fanned out to the sides and forward, so they spill out round the house and the rock
+		root.rotation = Vector3(-0.35, 0.0, (u - 0.5) * 2.4)
+		var segs: Array = []
+		var parent: Node3D = root
+		var r := 2.4 if front else 2.0
+		var nseg := 7 if lite else 10                         # long segments: long tentacles, few pieces
+		for k in nseg:
+			var sg := Node3D.new()
+			parent.add_child(sg)
+			sg.position = Vector3(0, -r * 3.6 if k > 0 else 0.0, 0)
+			_mi(_cyl(r, r * 3.9, 7), Vector3(0, -r * 1.8, 0), skin if (i + k) % 2 else skin2, sg, false)
+			if k % 2 == 1 and not lite:
+				_mi(_ball(r * 0.4, 6), Vector3(0, -r * 1.8, -r * 0.85), suck, sg, false)
+			segs.append(sg)
+			parent = sg
+			r *= 0.88
+		rb_tents.append([segs, randf() * TAU])
+	# lit from below by the black hole's glow: shapes catch the light, the rest falls to shadow
+	var glow := OmniLight3D.new()
+	glow.light_color = Color(0.85, 0.45, 1.0)
+	glow.light_energy = 4.0
+	glow.omni_range = 140.0
+	glow.position = Vector3(0, -20.0, -45.0)
+	cf.add_child(glow)
+	# vast dragon-like wings behind the head: an arm bone rising to a wrist, three long spars
+	# sweeping out and down from it, and a torn membrane stretched between - spread wide, so
+	# they read as wings and not as hands
+	for ws in [-1.0, 1.0]:
+		var wing := Node3D.new()
+		wing.position = Vector3(ws * 16.0, 18.0, 16.0)
+		cf.add_child(wing)
+		var wrist := Vector3(ws * 34.0, 30.0, 6.0)
+		_along(_taper(2.4, 1.4, 1.0, 6), Vector3.ZERO, wrist, crev, wing)
+		var tips := [Vector3(ws * 92.0, 22.0, 10.0), Vector3(ws * 84.0, -6.0, 12.0), Vector3(ws * 60.0, -22.0, 12.0)]
+		for t in tips:
+			_along(_taper(1.3, 0.2, 1.0, 5), wrist, t, crev, wing)
+		# the membrane's outline, from the wrist round the spar tips and back in to the body,
+		# each edge between spars torn into a ragged inward curve
+		var outline: Array = [wrist]
+		var prev: Vector3 = wrist
+		for t in tips:
+			if prev != wrist:
+				var mid: Vector3 = prev.lerp(t, 0.5)
+				var inward: Vector3 = mid.lerp(wrist, 0.3)
+				outline.append(prev.lerp(inward, 0.55) + Vector3(0, randf_range(-3.0, 3.0), 0))
+				outline.append(inward)
+				outline.append(inward.lerp(t, 0.45) + Vector3(0, randf_range(-3.0, 3.0), 0))
+			outline.append(t)
+			prev = t
+		outline.append(tips[2].lerp(Vector3(ws * 10.0, -12.0, 8.0), 0.5) + Vector3(0, 6.0, 0))
+		outline.append(Vector3(ws * 8.0, -12.0, 6.0))
+		var wst := SurfaceTool.new()
+		wst.begin(Mesh.PRIMITIVE_TRIANGLES)
+		for k in range(outline.size() - 1):
+			for q in [Vector3.ZERO, outline[k], outline[k + 1], Vector3.ZERO, outline[k + 1], outline[k]]:
+				wst.add_vertex(q)
+		wst.generate_normals()
+		_mi(wst.commit(), Vector3.ZERO, skin, wing, false)
+	# the tentacles that will reach out for the house: hidden until then, each a chain of segments
+	# laid along a curve every frame
+	rb_grab = []
+	var tseg := CylinderMesh.new()
+	tseg.top_radius = 1.0
+	tseg.bottom_radius = 1.0
+	tseg.height = 1.0
+	tseg.radial_segments = 7
+	tseg.rings = 1
+	for i in (5 if lite else 7):
+		var segs: Array = []
+		for j in 18:
+			var sm := MeshInstance3D.new()
+			sm.mesh = tseg
+			sm.material_override = skin if (i + j) % 2 else skin2
+			sm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			sm.visible = false
+			rb_world.add_child(sm)
+			segs.append(sm)
+		var sk := []
+		if not lite:
+			for j in 9:
+				var su := MeshInstance3D.new()
+				su.mesh = _ball(1.0, 6)
+				su.material_override = suck
+				su.visible = false
+				rb_world.add_child(su)
+				sk.append(su)
+		rb_grab.append([segs, sk, randf() * TAU])
+	cf.name = "cthulhu"
+	# the black hole, huge, right behind the house
+	var bq := QuadMesh.new()
+	bq.size = Vector2(3.2, 1.9)
+	var bhm := ShaderMaterial.new()
+	var bsh := Shader.new()
+	bsh.code = BLACKHOLE_SHADER
+	bhm.shader = bsh
+	bhm.set_shader_parameter("sky", Color(0.75, 0.3, 0.9))
+	var bh := MeshInstance3D.new()
+	bh.mesh = bq
+	bh.material_override = bhm
+	bh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	rb_world.add_child(bh)
+	bh.position = hp + (hp - hl).normalized() * 700.0 + Vector3(0, 60.0, 0)
+	bh.look_at(hl, Vector3.UP)
+	bh.rotation.y += PI
+	bh.scale = Vector3.ONE * 420.0
+	bh.name = "hole"
+	# a planet hanging in space off to one side
+	_mi(_ball(160.0, 20), edge + Vector3(520.0, -260.0, -700.0), _mat(Color8(90, 96, 120), "strata", 0.01), rb_world, false)
+	# a starfield all round, far away
+	var sf := SurfaceTool.new()
+	sf.begin(Mesh.PRIMITIVE_POINTS)
+	for i in (700 if lite else 1600):
+		var v := Vector3(randf_range(-1, 1), randf_range(-0.2, 1), randf_range(-1, 1))
+		if v.length() < 0.05:
+			continue
+		sf.set_color(Color.from_hsv(randf_range(0.5, 0.9), randf_range(0.0, 0.4), randf_range(0.6, 1.0)))
+		sf.add_vertex(v.normalized() * 6000.0)
+	var smat := StandardMaterial3D.new()
+	smat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	smat.vertex_color_use_as_albedo = true
+	smat.use_point_size = true
+	smat.point_size = 2.5
+	smat.disable_fog = true
+	var stars := MeshInstance3D.new()
+	stars.mesh = sf.commit()
+	stars.material_override = smat
+	stars.name = "stars"
+	rb_world.add_child(stars)
+	# pink and teal clouds drifting far below the bridge
+	for i in (10 if lite else 18):
+		var cp := _rb_p(randf_range(0.0, RB_LEN))
+		var cl := _mi(_soft_ball(Color(1.0, 0.6, 0.85, 0.5) if i % 2 else Color(0.4, 0.9, 0.95, 0.4)), cp + Vector3(randf_range(-160.0, 160.0), randf_range(-90.0, -50.0), randf_range(-40.0, 40.0)), null, rb_world, false)
+		cl.scale = Vector3(randf_range(50.0, 90.0), randf_range(14.0, 22.0), randf_range(40.0, 70.0))
+	rb_world.visible = false
+
+func _start_rainbow() -> void:
+	state = "rainbow"
+	rb_t = 0.0
+	rb_s = 0.0
+	if rb_world == null:
+		_build_rb_world()
+	rb_world.visible = true
+	# put the house back where it was, if a previous ending dragged it away
+	var hm: Node3D = rb_home
+	if hm.has_meta("p0"):
+		hm.global_position = hm.get_meta("p0")
+		hm.scale = hm.get_meta("s0")
+		hm.rotation.z = 0.0
+		hm.remove_meta("p0")
+		hm.remove_meta("s0")
+	if hm.has_meta("xf"):
+		hm.transform = hm.get_meta("xf")
+		hm.remove_meta("xf")
+	var cth0: Node3D = rb_world.get_node("cthulhu")
+	if cth0.has_meta("p0"):
+		cth0.global_position = cth0.get_meta("p0")
+		cth0.scale = cth0.get_meta("s0")
+		cth0.remove_meta("p0")
+		cth0.remove_meta("s0")
+	rb_rl = false
+	for tg in rb_grab:
+		for sm in tg[0] + tg[1]:
+			(sm as Node3D).visible = false
+	sky_root.visible = false
+	clouds.visible = false
+	for d in bthings:
+		if is_instance_valid(d.n):
+			d.n.queue_free()
+	bthings.clear()
+	cam.far = 9000.0
+	black_rect.color = Color(1, 1, 1, 1)
+	flash = 1.0
+	a_hits.append([0.0, 4.0])
+	a_thumps.append([0.0, 1.4, 0.0])
+	Input.vibrate_handheld(300)
+
+func _update_rainbow(dt: float) -> void:
+	rb_t += dt
+	rb_s = minf(rb_s + RB_V * dt * clampf(rb_t / 1.5, 0.3, 1.0), RB_LEN)
+	if rb_t < 1.5:
+		black_rect.color = Color(1, 1, 1, 1.0 - rb_t / 1.5)
+	# you don't know where you are - only that something isn't right, and that you want to get home
+	var say := [[0.8, "WHAT... WHERE AM I?", 2.5], [4.5, "THIS ISN'T THE ROAD HOME", 3.0], [9.0, "SOMETHING ISN'T RIGHT", 3.0], [14.0, "I JUST WANT TO GET HOME", 3.0], [18.5, "WAIT... IS THAT MY HOUSE?", 3.5], [22.5, "IT'S SO FAR... HOW DO I GET THERE?", 3.0], [26.0, "THAT BLACK HOLE... MY FAMILY...", 3.5]]
+	for sy in say:
+		if rb_t >= sy[0] and rb_t - dt < sy[0]:
+			_say(sy[1])
+			cap_t = sy[2]
+	# the camera: in the driver's seat, gliding up the bridge
+	var p := _rb_p(rb_s)
+	var ahead := _rb_p(rb_s + 25.0)
+	cam.position = p + Vector3(0, 1.3, 0)
+	# toward the end, your eyes drift off the road to the house far out over the void
+	var hk := _smooth(clampf((rb_s - (RB_LEN - 200.0)) / 160.0, 0.0, 1.0))
+	var hpos: Vector3 = rb_home.global_position + Vector3(0, 10.0, 0)
+	cam.look_at(ahead.lerp(cam.position + (hpos - cam.position).normalized() * 25.0, hk) + Vector3(0, 1.0 * (1.0 - hk), 0), Vector3.UP)
+	cam.fov = lerpf(cam.fov, 82.0, minf(1.0, dt * 2.0))
+	wheel.rotation.y = lerpf(wheel.rotation.y, -(_rb_p(rb_s + 8.0).x - p.x) * 0.05, 0.1)
+	(rb_world.get_node("stars") as Node3D).position = cam.position
+	# shooting stars streaking across the sky
+	rb_streak_t -= dt
+	if rb_streak_t <= 0.0:
+		rb_streak_t = randf_range(0.15, 0.45)
+		var sp := cam.position + Vector3(randf_range(-400.0, 400.0), randf_range(150.0, 400.0), -randf_range(200.0, 900.0))
+		var vel := Vector3(randf_range(-0.6, 0.6), -0.8, randf_range(-0.2, 0.3)).normalized() * randf_range(220.0, 320.0)
+		var m := Node3D.new()
+		rb_world.add_child(m)
+		m.position = sp
+		var tail := _mi(_taper(1.6, 0.05, 60.0, 4), Vector3(0, 0, 30.0), _glow_mat(Color.from_hsv(randf_range(0.5, 0.95), 0.6, 1.0, 0.8)), m, false)
+		tail.rotation.x = PI * 0.5
+		m.look_at(sp + vel, Vector3.UP)
+		rb_streaks.append([m, vel, 0.0])
+	var keep: Array = []
+	for sk in rb_streaks:
+		sk[2] += dt
+		(sk[0] as Node3D).position += sk[1] * dt
+		if sk[2] > 2.0:
+			(sk[0] as Node3D).queue_free()
+		else:
+			keep.append(sk)
+	rb_streaks = keep
+	# the tentacles on its face drift and curl; your family trembles
+	var tt := Time.get_ticks_msec() * 0.001
+	for tn in rb_tents:
+		for k in (tn[0] as Array).size():
+			var sg: Node3D = tn[0][k]
+			# a wave running down each one: it curls and lashes, more toward the tip
+			var amp := 0.22 + 0.025 * k
+			sg.rotation = Vector3(amp * sin(tt * 2.2 - k * 0.55 + tn[1]), 0.0, amp * 1.2 * sin(tt * 1.7 - k * 0.5 + tn[1] * 1.3))
+	for fb in rb_fam:
+		(fb as Node3D).rotation.z = sin(tt * 40.0 + (fb as Node3D).position.z * 10.0) * 0.025   # trembling, on the spot
+	# at the end of the road: the view closes in across the void on the house - your family
+	# huddled out front, and behind them, in the black hole's shadow, a face
+	if rb_s >= RB_LEN:
+		var e := rb_t - (RB_LEN / RB_V + 1.0)
+		var home: Node3D = rb_home
+		# first the house with the black hole behind it, then in close on your family, then
+		# pull back up to the face in the dark
+		var fam_p: Vector3 = (rb_fam[0] as Node3D).global_position + Vector3(0, 3.5, 0) if not rb_fam.is_empty() else home.global_position
+		var wide: Vector3 = home.global_position + Vector3(0, 70.0, 0)
+		var z1 := _smooth(clampf((e - 0.5) / 3.0, 0.0, 1.0))
+		var z2 := _smooth(clampf((e - 3.5) / 2.0, 0.0, 1.0)) * (1.0 - _smooth(clampf((e - 7.0) / 1.5, 0.0, 1.0)))
+		var target: Vector3 = wide.lerp(fam_p, z2)
+		cam.look_at(cam.position + (target - cam.position).normalized() * 25.0, Vector3.UP)
+		cam.fov = lerpf(lerpf(82.0, 13.0, z1), 1.4, z2)
+		var say2 := [[1.0, "MY FAMILY!", 2.5], [4.5, "THEY'RE SO SCARED...", 2.5], [8.0, "...WHAT IS THAT IN THE DARK?", 3.5]]
+		for sy in say2:
+			if e >= sy[0] and e - dt < sy[0]:
+				_say(sy[1])
+				cap_t = sy[2]
+				if sy[0] == 8.0:
+					a_thumps.append([0.0, 1.6, 0.0])
+					Input.vibrate_handheld(400)
+		# then it moves: tentacles uncoil from its face, reach across the dark, wrap round the
+		# house, and drag it - your family and all - back into the black hole
+		var cth: Node3D = rb_world.get_node("cthulhu")
+		var hole: Node3D = rb_world.get_node("hole")
+		if not home.has_meta("p0"):
+			home.set_meta("p0", home.global_position)
+			home.set_meta("s0", home.scale)
+		var hp0: Vector3 = home.get_meta("p0")
+		var hs0: Vector3 = home.get_meta("s0")
+		var g1 := _smooth(clampf((e - 11.0) / 2.4, 0.0, 1.0))      # reaching out
+		var g2 := _smooth(clampf((e - 13.8) / 3.2, 0.0, 1.0))      # the pull
+		var into: Vector3 = hole.global_position
+		var hnow: Vector3 = hp0.lerp(into, g2 * g2)
+		var hsz: float = home.scale.x
+		var tt2 := Time.get_ticks_msec() * 0.001
+		for i in rb_grab.size():
+			var tg: Array = rb_grab[i]
+			var u := float(i) / maxf(rb_grab.size() - 1, 1)
+			var root: Vector3 = cth.to_global(Vector3(lerpf(-10.0, 10.0, u), -2.0, -14.0))
+			# each one wraps a different part of the house: round the walls, over the roof
+			var ang: float = TAU * u + tg[2]
+			var wrap: Vector3 = hnow + Vector3(cos(ang) * 7.0 * hsz, (2.0 + 4.0 * fmod(u * 3.0, 1.0)) * hsz, sin(ang) * 5.0 * hsz)
+			var side := (u - 0.5) * 2.0
+			var ctrl: Vector3 = root.lerp(wrap, 0.5) + cth.global_transform.basis.x.normalized() * side * 160.0 + Vector3(sin(tt2 * 2.6 + tg[2]) * 70.0, -40.0 + 60.0 * sin(tt2 * 2.0 + i), cos(tt2 * 1.9 + tg[2]) * 40.0)
+			var segs: Array = tg[0]
+			var n_s := segs.size()
+			for j in n_s:
+				var t0 := float(j) / n_s * g1
+				var t1 := float(j + 1) / n_s * g1
+				var a0: Vector3 = root.lerp(ctrl, t0).lerp(ctrl.lerp(wrap, t0), t0)
+				var a1: Vector3 = root.lerp(ctrl, t1).lerp(ctrl.lerp(wrap, t1), t1)
+				# a ripple running along it (pinned at the face and at the house)
+				a0 += Vector3(sin(t0 * 14.0 - tt2 * 7.0 + tg[2]), cos(t0 * 11.0 - tt2 * 6.0), 0) * 9.0 * sin(t0 / maxf(g1, 0.01) * PI)
+				a1 += Vector3(sin(t1 * 14.0 - tt2 * 7.0 + tg[2]), cos(t1 * 11.0 - tt2 * 6.0), 0) * 9.0 * sin(t1 / maxf(g1, 0.01) * PI)
+				var sm: MeshInstance3D = segs[j]
+				sm.visible = g1 > 0.01
+				if not sm.visible:
+					continue
+				var dv := a1 - a0
+				var ln := maxf(dv.length(), 0.01)
+				var y := dv / ln
+				var x := y.cross(Vector3.UP if absf(y.y) < 0.95 else Vector3.RIGHT).normalized()
+				var z := x.cross(y)
+				var r: float = lerpf(9.0, 2.0, float(j) / n_s)
+				sm.global_transform = Transform3D(Basis(x * r, y * ln * 1.15, z * r), (a0 + a1) * 0.5)
+			var sk: Array = tg[1]
+			for j in sk.size():
+				var tj := (float(j) + 0.5) / sk.size() * g1
+				var sp: Vector3 = root.lerp(ctrl, tj).lerp(ctrl.lerp(wrap, tj), tj)
+				var su: MeshInstance3D = sk[j]
+				su.visible = g1 > 0.05
+				su.global_position = sp + Vector3(0, -lerpf(8.0, 2.0, float(j) / sk.size()), 0)
+				su.scale = Vector3.ONE * lerpf(3.0, 1.0, float(j) / sk.size())
+		# the house goes with it, stretched out toward the hole as it falls in
+		# upright and whole, dragged straight back; it only shrinks away right at the end
+		home.global_position = hp0.lerp(into, g2 * g2)
+		home.scale = hs0 * maxf(1.0 - _smooth(clampf((g2 - 0.75) / 0.25, 0.0, 1.0)), 0.01)
+		home.rotation.z = 0.0
+		if e > 13.0 and e < 17.0:
+			shake = maxf(shake, 0.4 + 0.6 * g2)
+		var say3 := [[11.3, "NO!", 1.6], [13.6, "LET THEM GO!", 2.0], [16.2, "NOOOO!", 2.0]]
+		for sy in say3:
+			if e >= sy[0] and e - dt < sy[0]:
+				_say(sy[1])
+				cap_t = sy[2]
+				a_thumps.append([0.0, 1.8, 0.0])
+				Input.vibrate_handheld(500)
+		if e >= 16.9 and e - dt < 16.9:
+			flash = 1.0
+			a_hits.append([0.0, 6.0])
+		# then the black hole takes him too: dragged in after them, shrinking into the dark
+		if not cth.has_meta("p0"):
+			cth.set_meta("p0", cth.global_position)
+			cth.set_meta("s0", cth.scale)
+		var c3 := _smooth(clampf((e - 17.4) / 3.0, 0.0, 1.0))
+		cth.global_position = (cth.get_meta("p0") as Vector3).lerp(into, c3 * c3)
+		cth.scale = (cth.get_meta("s0") as Vector3) * maxf(1.0 - c3, 0.01)
+		if e >= 17.6 and e - dt < 17.6:
+			_say("THE BLACK HOLE IS PULLING HIM IN TOO!")
+			cap_t = 2.6
+			a_thumps.append([0.0, 1.8, 0.0])
+			Input.vibrate_handheld(400)
+		if e > 17.0 and e < 20.5:
+			shake = maxf(shake, 0.5)
+		# the camera follows the house in, then him
+		if e > 10.5 and e < 21.2:
+			var follow: Vector3 = (home.global_position + Vector3(0, 30.0, 0)) if e < 17.2 else cth.global_position
+			cam.look_at(cam.position + (follow - cam.position).normalized() * 25.0, Vector3.UP)
+			cam.fov = lerpf(cam.fov, 16.0 if e < 17.2 else 30.0, minf(1.0, dt * 1.5))
+		# a white-out as he goes through...
+		if e < 21.2:
+			black_rect.color = Color(1, 1, 1, clampf((e - 20.2) / 1.0, 0.0, 1.0))
+		# ...and out the other side: the sunken city
+		if e >= 21.2:
+			if not rb_rl:
+				_rb_to_rlyeh()
+			_rb_rlyeh_scene(dt, e - 21.2)
+		if e > 38.5:
+			_rainbow_end()
+
+# the sunken city: R'lyeh, the same drowned city beyond the pit, built far away from the bridge
+var rb_rl := false
+func _rb_to_rlyeh() -> void:
+	rb_rl = true
+	rb_world.visible = false
+	if hs_fx == null or not is_instance_valid(hs_fx):
+		hs_fx = Node3D.new()
+		world.add_child(hs_fx)
+	if rl_root == null:
+		_build_rlyeh()
+	rl_root.visible = true
+	cam.far = maxf(cam.far, 14000.0)
+	# your house - your family - set down on a ledge at his feet
+	var home: Node3D = rb_home
+	if not home.has_meta("xf"):
+		home.set_meta("xf", home.transform)
+	home.reparent(rl_root, false)
+	home.position = Vector3(-260.0, 240.0, -1050.0)
+	home.rotation = Vector3(0.0, PI + 0.3, 0.0)
+	home.scale = Vector3.ONE * 9.0
+	var ledge := _mi(_box_mesh(Vector3(420.0, 60.0, 320.0)), Vector3(-260.0, 208.0, -1050.0), _mat(Color8(28, 52, 40), "strata", 0.03), rl_root)
+	ledge.name = "rb_ledge"
+
+func _rb_rlyeh_scene(dt: float, v: float) -> void:
+	# out of the white
+	black_rect.color = Color(1, 1, 1, clampf(1.0 - v / 1.4, 0.0, 1.0))
+	# far across the drowned city to him, rising from it, then in on his face - and down at
+	# what he brought back with him
+	var far := RL_C + Vector3(-1200.0, 820.0, -3300.0)
+	var near := RL_C + Vector3(-700.0, 980.0, -2100.0)
+	var k := _smooth(clampf((v - 1.0) / 7.0, 0.0, 1.0))
+	var cpos: Vector3 = far.lerp(near, k)
+	var look: Vector3 = (RL_C + Vector3(0, 650.0, 300.0)).lerp(RL_C + Vector3(0, 1000.0, 250.0), k)
+	var down := _smooth(clampf((v - 10.5) / 2.5, 0.0, 1.0))
+	look = look.lerp(RL_C + Vector3(-260.0, 300.0, -1050.0), down)
+	cpos = cpos.lerp(RL_C + Vector3(-560.0, 520.0, -1750.0), down)
+	cam.position = cpos
+	cam.look_at(look, Vector3.UP)
+	cam.rotate_object_local(Vector3(0, 0, 1), 0.08 * sin(v * 0.45))
+	cam.fov = lerpf(cam.fov, 68.0, minf(1.0, dt))
+	rl_body.rotation.x = -0.12 * k
+	rl_head.rotation.x = 0.28 * k
+	for tt in rl_tents:
+		var pv: Node3D = tt[0]
+		pv.rotation = Vector3(0.12 * sin(v * 0.8 + tt[1]), 0, 0.1 * sin(v * 0.6 + tt[1] * 1.3))
+	var eo: float = clampf((v - 7.5) / 0.8, 0.0, 1.0)
+	for ey in rl_eyes:
+		(ey[0] as Node3D).scale = Vector3(22.0 + 8.0 * eo, 5.0 + 9.0 * eo, 6.0)
+		(ey[1] as Node3D).scale = Vector3.ONE * (22.0 + 26.0 * eo)
+		(ey[2] as OmniLight3D).light_energy = 3.0 + 9.0 * eo
+	var say := [[1.6, "THE SUNKEN CITY...", 2.6], [4.8, "HE'S BACK IN HIS CITY.", 2.6], [8.0, "HE'S AWAKE.", 2.4], [11.0, "...AND HE BROUGHT THEM WITH HIM.", 3.0]]
+	for sy in say:
+		if v >= sy[0] and v - dt < sy[0]:
+			_say(sy[1])
+			cap_t = sy[2]
+			if sy[0] == 8.0:
+				a_thumps.append([0.0, 1.8, 0.0])
+				Input.vibrate_handheld(400)
+	# fade out, and then...
+	if v > 14.0:
+		black_rect.color = Color(0, 0, 0, clampf((v - 14.0) / 1.2, 0.0, 1.0))
+	if v >= 15.6 and v - dt < 15.6:
+		_say("TO BE CONTINUED...")
+		cap_t = 4.5
+
+# leaving the sunken city: put the house back on the bridge's rock and clear R'lyeh away
+func _rb_rl_clear() -> void:
+	if not rb_rl:
+		return
+	rb_rl = false
+	var home: Node3D = rb_home
+	if home != null and home.get_parent() != rb_world:
+		home.reparent(rb_world, false)
+	if hs_fx != null and is_instance_valid(hs_fx):
+		hs_fx.queue_free()
+	hs_fx = null
+	rl_root = null
+	rl_hole = null
+
+func _rainbow_end() -> void:
+	_rb_rl_clear()
+	for sk in rb_streaks:
+		if is_instance_valid(sk[0]):
+			(sk[0] as Node3D).queue_free()
+	rb_streaks.clear()
+	rb_world.visible = false
+	rb_on = false
+	sky_root.visible = true
+	_bike_teardown()
+	black_rect.color = Color(0, 0, 0, 0)
+	found = {}
+	retry_level = "quake"
+	if tour >= 0:
+		_tour_next()
+		return
+	_show_menu("TO BE CONTINUED...", "You found every secret: the alternate ending.", "AGAIN")
+
+func _rainbow_atmosphere() -> void:
+	if rb_rl:
+		_void_sky()
+		return
+	var tt := Time.get_ticks_msec() * 0.001
+	# northern lights: the horizon slowly shifting between teal, violet and magenta
+	var aur := Color.from_hsv(fposmod(0.5 + 0.12 * sin(tt * 0.3), 1.0), 0.75, 0.75)
+	env.fog_light_color = Color8(60, 40, 110)
+	env.fog_density = 0.0004
+	sky_mat.sky_top_color = Color8(14, 10, 48).lerp(Color(1, 1, 1), flash * 0.4)
+	sky_mat.sky_horizon_color = aur.lerp(Color8(255, 90, 160), 0.35)
+	sky_mat.ground_horizon_color = Color8(80, 40, 120)
+	sky_mat.ground_bottom_color = Color8(20, 14, 40)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color8(180, 160, 230)
+	env.ambient_light_energy = 0.9
+	sun.light_color = Color(0.85, 0.8, 1.0)
+	sun.light_energy = 0.6
+
 # the rest of a frame in the car: hazards, the steering wheel, the finish
 func _carrun_tail(dt: float) -> void:
 	if c_tip > 0.0:
@@ -9596,6 +12549,10 @@ func _carrun_tail(dt: float) -> void:
 	_bike_things(dt)
 	wheel.rotation.y = lerpf(wheel.rotation.y, -bvx * 0.09, 0.3)
 	# the trail runs out at the main road: left for home, right for the main road out
+	# every secret found this run: no fork in the road - it becomes the rainbow bridge
+	if found_all() and bt > J_T - 170.0:
+		_start_rainbow()
+		return
 	if bt > J_T - 170.0 and not c_asked:
 		c_asked = true
 		_say("LEFT: GO HOME  RIGHT: CONTINUE  PRESS DOWN TO TAKE A SHORT REST")
@@ -10112,6 +13069,10 @@ func _bike_things(dt: float) -> void:
 				(d.ring as Node3D).scale = Vector3(rr * 2.0, sz * 30.0, rr * 2.0)
 				(d.ring as Node3D).visible = d.age < 6.0
 				gone = d.age > 14.0
+			"golem", "drop", "gbridge", "gmole":
+				_geo_things(dt, d)
+			"bfrun", "bfthrow", "bfclub":
+				_bf_things(dt, d)
 			"kit":
 				n.rotation.y += dt * 2.5
 				n.position.y = _bike_h(d.off, d.t0) + 1.2 + 0.15 * sin(bike_t * 3.0)
@@ -10200,12 +13161,16 @@ func _bike_things(dt: float) -> void:
 			gone = d.t0 < bt - 30.0
 		if gone:
 			n.queue_free()
+			if d.has("mk") and is_instance_valid(d.mk):
+				d.mk.queue_free()
+			if d.has("rock") and is_instance_valid(d.rock):
+				d.rock.queue_free()
 		else:
 			keep.append(d)
 	bthings = keep
 
 func _bike_crash(why: String) -> void:
-	if invuln > 0.0:
+	if invuln > 0.0 or test_god:
 		return
 	if car_mode:
 		_hit(1, why)
@@ -10223,18 +13188,28 @@ func _bike_crash(why: String) -> void:
 func _bike_cam(dt: float) -> void:
 	var off := Vector3(randf_range(-1, 1), randf_range(-1, 1), 0) * 0.04 * shake
 	# your eyes, just behind the bars, leaning with the bike
-	var head: Vector3 = bike.global_transform * (Vector3(0, 1.3, -0.2) if car_mode else Vector3(0, 1.62, 0.02))
+	var head: Vector3 = bike.global_transform * (Vector3(0, 1.3, -0.2) if car_mode else Vector3(0, 1.62 - 0.5 * (bike_duck if geode else 0.0), 0.02 + 0.2 * (bike_duck if geode else 0.0)))
 	var bob := Vector3(0, 0.03 * sin(bike_t * 17.0) * (0.0 if b_air else bspeed / BIKE_TOP), 0)
 	var k: float = 1.0
+	var walk := 0.0
 	if bike_from_land:
-		# you turn from the eruption to the bike and climb on
-		k = _smooth(clampf((bike_t - 0.6) / 1.2, 0.0, 1.0))
+		# you turn from the eruption, spot the bike, walk up to it and climb on
+		k = _smooth(clampf((bike_t - 1.4) / 2.0, 0.0, 1.0))
+		walk = _smooth(clampf((bike_t - 0.6) / 1.6, 0.0, 1.0))
 	var p := bike.position
-	var eye := Vector3(p.x - 0.8, p.y + 1.7, p.z - 1.2)
+	# you first see it side-on from a few steps away (both wheels in view), then walk round to it
+	var side_view: Vector3 = bike.global_transform * Vector3(-4.2, 1.5, 0.3)
+	var eye := Vector3(p.x - 0.8, p.y + 1.7, p.z - 1.2).lerp(side_view, 1.0 - walk)
+	if bike_from_land and walk < 1.0:
+		eye.y += 0.06 * sin(bike_t * 9.0) * walk   # footsteps
 	cam.position = eye.lerp(head + bob, k) + off
 	var ahead: Vector3 = bike.global_transform * (Vector3(0, 0.2, 14.0) if car_mode else Vector3(0, -0.9, 14.0))
 	var volc := Vector3(0, 300.0, volc_z)
-	cam.look_at(volc.lerp(ahead, k), Vector3.UP)
+	var look := volc
+	if bike_from_land:
+		# from the eruption, down to the bike as you walk up to it, then along the trail
+		look = volc.lerp(p + Vector3(0, 0.7, 0), _smooth(clampf((bike_t - 0.2) / 0.8, 0.0, 1.0)))
+	cam.look_at(look.lerp(ahead, k), Vector3.UP)
 	cam.rotation.z += bike.rotation.z * (0.25 if car_mode else 0.8) * k
 	cam.fov = lerp(cam.fov, 80.0 + 8.0 * clampf(bspeed / BIKE_TOP, 0.0, 1.0), minf(1.0, dt * 2.0))
 
@@ -10771,12 +13746,111 @@ func _tour_next() -> void:
 			_spawn_whirl(-9.0)
 		5:
 			_tour_scene("THE RESCUE", "tsunami", LEVEL_LEN - 3.0, 9.0)
+		# the rest of the game: each scene plays the real sequence with you unhurtable and the
+		# steering done for you, and moves on by itself after a while (or on SKIP)
+		6:
+			_tour_clean()
+			_begin_sky(false)
+			_say("THE SKYDIVE")
+		7:
+			_tour_clean()
+			_tour_sky_play()
+			_open_rift()
+			rift_z = -dist - 420.0
+			rift.position = Vector3(rift_x, _sky_y(rift_z, rift_h), rift_z)
+			test_autorift = true
+			_say("SECRET: A RIP IN SPACE-TIME")
+		8:
+			_tour_clean()
+			_tour_sky_play()
+			_enter_rift()
+			jt = 0.59
+			_update_riftfall(0.02)
+			dist = 300.0
+			next_z = -dist - 60.0
+			_say("SECRET: DEEP SPACE")
+		9:
+			_tour_clean()
+			_tour_sky_play()
+			_enter_rift()
+			jt = 0.59
+			_update_riftfall(0.02)
+			state = "play"
+			black_rect.color = Color(0, 0, 0, 0)
+			dist = BH_GRAB_AT + 150.0
+			next_z = -dist - 1e6
+			_say("SECRET: THE BLACK HOLE")
+		10:
+			_tour_clean()
+			_begin_bike(false)
+			_say("VOLCANO ESCAPE")
+		11:
+			_tour_clean()
+			tour_force = "geode"
+			_begin_bike(false)
+			test_autorift = true
+			_say("SECRET: THE GEODE")
+		12:
+			_tour_clean()
+			tour_force = "bigfoot"
+			_begin_car()
+			test_autorift = true
+			_say("THE ROAD HOME")
+		13:
+			_tour_clean()
+			_begin_car()
+			for k in SECRETS:
+				found[k] = true
+			_start_rainbow()
 		_:
 			tour = -1
+			_tour_clean()
 			retry_level = tour_prev_retry
 			_reset_run(false)
 			_set_level("quake")
 			_show_menu("JUST SURVIVE", "That's the tour.", "RUN")
+
+# between tour scenes: put away whatever the last one left out
+func _tour_clean() -> void:
+	_rb_rl_clear()
+	tour_clock = 0.0
+	tour_force = ""
+	test_autorift = OS.is_debug_build() and "--autorift" in OS.get_cmdline_user_args()
+	test_god = tour >= 6 or (OS.is_debug_build() and "--god" in OS.get_cmdline_user_args())
+	_rift_remove()
+	_space_teardown()
+	_return_teardown()
+	_bike_teardown()
+	if rb_world != null:
+		rb_world.visible = false
+		for sk in rb_streaks:
+			if is_instance_valid(sk[0]):
+				(sk[0] as Node3D).queue_free()
+		rb_streaks.clear()
+	found = {}
+	black_rect.color = Color(0, 0, 0, 0)
+	cam.fov = 80.0
+	_plan_run("quake")
+
+# straight into the skydive's glide, past the seaplane intro
+func _tour_sky_play() -> void:
+	_begin_sky(false)
+	jt = 5.99
+	_update_skyintro(0.02)
+	crash_on = false
+	plane.visible = false
+	if crash_smoke != null and is_instance_valid(crash_smoke):
+		crash_smoke.queue_free()
+		crash_smoke = null
+	state = "play"
+	dist = 400.0
+	next_z = -dist - 60.0
+	cloud_z = -dist
+
+# how long each of the later scenes runs before the tour moves on by itself
+const TOUR_LEN := {6: 16.0, 7: 16.0, 8: 14.0, 9: 30.0, 10: 16.0, 11: 22.0, 12: 34.0, 13: 70.0}
+var tour_clock := 0.0
+var tour_force := ""            # "geode" / "bigfoot": make that secret appear right away
 
 func _update_tour(dt: float) -> void:
 	tour_t += dt
@@ -11045,6 +14119,21 @@ void fragment() {
 	pct_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.6))
 	root.add_child(pct_label)
 
+	# FPS readout at the top centre (top-right is the SKIP button), for checking phone
+	# performance in test builds
+	if OS.is_debug_build():
+		fps_label = Label.new()
+		fps_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
+		fps_label.offset_left = -200
+		fps_label.offset_right = 200
+		fps_label.offset_top = 24
+		fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		fps_label.add_theme_font_size_override("font_size", 36)
+		fps_label.add_theme_color_override("font_color", Color(0.6, 1.0, 0.6, 0.9))
+		fps_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.7))
+		fps_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		root.add_child(fps_label)
+
 	# movement buttons
 	var bl := _btn("", 0, 1, 24, -280, 290, 250)
 	var br := _btn("", 0, 1, 330, -280, 290, 250)
@@ -11074,6 +14163,12 @@ void fragment() {
 	look_row = Control.new()
 	look_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(look_row)
+	# back to the main menu from anywhere in a run
+	home_btn = _btn("MENU", 1, 0, -200, 40, 170, 80)
+	home_btn.add_theme_font_size_override("font_size", 30)
+	home_btn.visible = false
+	home_btn.pressed.connect(_go_home)
+	root.add_child(home_btn)
 	skip_btn = _btn("SKIP", 1, 0, -260, 40, 220, 100)
 	skip_btn.add_theme_font_size_override("font_size", 36)
 	skip_btn.visible = false
@@ -11182,8 +14277,85 @@ void fragment() {
 	tour_btn.add_theme_font_size_override("font_size", 40)
 	tour_btn.pressed.connect(_start_tour)
 	menu_box.add_child(tour_btn)
+	# shown in the tour button's place when a newer build is out (Android app only)
+	update_btn = _btn("Update available: download", 0.5, 0.5, -280, -880, 560, 100)
+	update_btn.add_theme_font_size_override("font_size", 36)
+	var upd := StyleBoxFlat.new()
+	upd.bg_color = Color8(60, 170, 90)
+	upd.set_corner_radius_all(14)
+	update_btn.add_theme_stylebox_override("normal", upd)
+	update_btn.add_theme_stylebox_override("hover", upd)
+	update_btn.add_theme_stylebox_override("pressed", upd)
+	update_btn.pressed.connect(func(): OS.shell_open(update_url))
+	update_btn.visible = false
+	menu_box.add_child(update_btn)
 	_update_level_btn()
 	root.add_child(menu_box)
+	_check_update()
+
+# ---------------------------------------------------------------- updates
+# The Android app asks GitHub for the latest test build. Each build is published as a release
+# tagged "build-N" with the APK attached; if N is newer than GAME_BUILD, the menu offers it.
+# (The web version needs none of this: the page always serves the newest build.)
+const GAME_BUILD := 22
+const UPDATE_API := "https://api.github.com/repos/seank1230-ai/just-survive-play/releases/latest"
+var update_btn: Button
+var update_url := ""
+
+func _check_update() -> void:
+	# test builds on a PC: --checkupdate runs the check, --buildas=N pretends to be build N
+	var args := OS.get_cmdline_user_args()
+	var mine := GAME_BUILD
+	for a in args:
+		if OS.is_debug_build() and a.begins_with("--buildas="):
+			mine = int(a.get_slice("=", 1))
+	if not OS.has_feature("android") and not (OS.is_debug_build() and "--checkupdate" in args):
+		return
+	var req := HTTPRequest.new()
+	req.timeout = 10.0
+	add_child(req)
+	req.request_completed.connect(func(result: int, code: int, _hdrs: PackedStringArray, body: PackedByteArray):
+		req.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS or code != 200:
+			return
+		var j = JSON.parse_string(body.get_string_from_utf8())
+		if typeof(j) != TYPE_DICTIONARY:
+			return
+		var tag := str(j.get("tag_name", ""))
+		if not tag.begins_with("build-") or int(tag.substr(6)) <= mine:
+			return
+		for a in j.get("assets", []):
+			if typeof(a) == TYPE_DICTIONARY and str(a.get("name", "")).ends_with(".apk"):
+				update_url = str(a.get("browser_download_url", ""))
+		if update_url != "":
+			update_btn.text = "Update available (build %d): download" % int(tag.substr(6))
+			update_btn.visible = true
+			tour_btn.visible = false)
+	req.request(UPDATE_API, PackedStringArray(["User-Agent: just-survive-game", "Accept: application/vnd.github+json"]))
+
+var home_btn: Button
+
+# quit the run and go back to the main menu, on the level you were playing
+func _go_home() -> void:
+	if menu_box.visible:
+		return
+	if tour >= 0:
+		tour = -1
+		_tour_clean()
+		retry_level = tour_prev_retry
+	elif bike_on:
+		retry_level = "car" if car_mode else "bike"
+	else:
+		retry_level = level
+	_bike_teardown()
+	_space_teardown()
+	_return_teardown()
+	black_rect.color = Color(0, 0, 0, 0)
+	flash = 0.0
+	shake = 0.0
+	cap_t = 0.0
+	_reset_run(false)
+	_show_menu("JUST SURVIVE", LEVEL_SUBS[retry_level], "RUN")
 
 func _update_level_btn() -> void:
 	level_btn.text = {"quake": "Level: Valley collapse", "tsunami": "Level: Tsunami", "sky": "Level: Wingsuit skydive", "bike": "Level: Volcano escape", "car": "Level: The road home"}[retry_level]
@@ -11207,6 +14379,7 @@ func _show_menu(title: String, sub: String, btn: String) -> void:
 # ---------------------------------------------------------------- game flow
 func _start() -> void:
 	black_rect.color.a = 0.0
+	found = {}       # a new run: no secrets found yet
 	_reset_run(false)
 	_plan_run(retry_level)
 	if retry_level == "tsunami":
@@ -11251,6 +14424,9 @@ func _end(win: bool, why: String) -> void:
 			how = "You touched down just as the earthquake hit."
 		elif level == "sky" and sky_end == "tsunami":
 			how = "A meteor hit the ocean and the wave came for you."
+		if space_won:
+			how = "You fell through a rip in space-time, and a black hole spat you back out over Earth."
+			space_won = false
 		retry_level = "quake"
 		_show_menu("YOU SURVIVED", how + "\nYou made it through every level.", "AGAIN")
 	else:
@@ -11313,6 +14489,8 @@ func _on_button(pos: Vector2) -> bool:
 		if c is Control and c.is_visible_in_tree() and c.get_global_rect().has_point(pos):
 			return true
 	if skip_btn.visible and skip_btn.get_global_rect().has_point(pos):
+		return true
+	if home_btn.visible and home_btn.get_global_rect().has_point(pos):
 		return true
 	return false
 
@@ -11378,6 +14556,38 @@ func _unhandled_key_input(e: InputEvent) -> void:
 			_jump()
 
 func _process(dt: float) -> void:
+	if tour >= 6 and TOUR_LEN.has(tour) and not menu_box.visible:
+		tour_clock += dt
+		if tour_clock > TOUR_LEN[tour]:
+			_tour_next()
+	# test builds: --shot=SECONDS:FILE.png saves a screenshot (several allowed), for checking visuals
+	if OS.is_debug_build() and not shots_done:
+		for a in OS.get_cmdline_user_args():
+			if a.begins_with("--shot="):
+				var spec := a.get_slice("=", 1)
+				var at := float(spec.get_slice(":", 0))
+				var t_now := Time.get_ticks_msec() * 0.001
+				if t_now >= at and not shots_taken.has(spec):
+					shots_taken[spec] = true
+					get_viewport().get_texture().get_image().save_png(spec.substr(spec.find(":") + 1))
+		shots_done = shots_taken.size() >= Array(OS.get_cmdline_user_args()).filter(func(x): return x.begins_with("--shot=")).size()
+	if fps_label:
+		# FPS, the slowest frame in the last half second (catches stutters the average hides)
+		# and draw calls (each one is a separate object the GPU draws: the usual phone bottleneck)
+		fps_worst = maxf(fps_worst, dt)
+		fps_t -= dt
+		if fps_t <= 0.0:
+			fps_t = 0.5
+			var dc := int(Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME))
+			fps_label.text = "%d FPS  %d ms\n%d draws" % [Engine.get_frames_per_second(), int(fps_worst * 1000.0), dc]
+			if perf_log:
+				print("PERF fps=%d worst_ms=%d draws=%d objects=%d prims=%d nodes=%d proc_ms=%.1f" % [Engine.get_frames_per_second(), int(fps_worst * 1000.0), dc,
+					int(Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)), int(Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)),
+					int(Performance.get_monitor(Performance.OBJECT_NODE_COUNT)), Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0])
+			fps_worst = 0.0
+			if perf_log and not perf_dumped and Time.get_ticks_msec() > 8000:
+				perf_dumped = true
+				_perf_dump()
 	var lp := Time.get_ticks_msec() * 0.001
 	for lm in lava_mats:
 		lm.set_shader_parameter("emit", float(lm.get_meta("glow")) * (0.85 + 0.15 * sin(lp * 2.6) + 0.06 * sin(lp * 7.3)))
@@ -11391,6 +14601,12 @@ func _process(dt: float) -> void:
 		_update_underfall(dt)
 	elif state == "deepfall":
 		_update_deepfall(dt)
+	elif state == "rainbow":
+		_update_rainbow(dt)
+	elif state == "riftfall":
+		_update_riftfall(dt)
+	elif state == "bhfall":
+		_update_bhfall(dt)
 	elif state == "intro":
 		_update_intro(dt)
 	elif state == "cine":
@@ -11419,12 +14635,17 @@ func _process(dt: float) -> void:
 	elif state == "menu":
 		_update_menu_preview(dt)
 	skip_btn.visible = state in ["cine", "rescue", "skyintro"] or tour >= 0
+	home_btn.visible = not menu_box.visible
+	# top-right corner, or just under SKIP while that's showing
+	home_btn.offset_top = 160.0 if skip_btn.visible else 40.0
+	home_btn.offset_bottom = home_btn.offset_top + 80.0
 	for b in move_btns:
 		b.visible = not menu_box.visible
 	flash *= exp(-dt * 6.0)
 	flash_rect.color = Color(1, 1, 1, min(0.85, flash * 0.8))
 	cap_t -= dt
 	cap_label.modulate.a = clamp(cap_t / 0.5, 0.0, 1.0)
+	_update_return(dt)
 	_update_camera(dt)
 	if state == "rescue":
 		_rescue_cam()
@@ -11434,12 +14655,14 @@ func _process(dt: float) -> void:
 	for i in hearts.size():
 		hearts[i][0].visible = i < max_hp()
 		hearts[i][1].visible = i < max_hp()
-	hp_box.visible = state in ["play", "jump", "underfall", "deepfall", "intro", "rescue", "sucked", "chute", "skyintro", "bike", "bikeend", "carrun", "carturn", "doom"]
+	hp_box.visible = state in ["play", "jump", "underfall", "deepfall", "riftfall", "intro", "rescue", "sucked", "chute", "skyintro", "bike", "bikeend", "carrun", "carturn", "doom"]
 	for i in hearts.size():
 		var full := i < health
 		hearts[i][1].modulate = Color(0.94, 0.35, 0.24, 1.0 if full else 0.25)
 		hearts[i][0].modulate = Color(1.0, 0.12, 0.05, (0.25 + 0.45 * beat) if full else 0.0)
-	if level == "sky" and state in ["play", "chute"]:
+	if space and state == "play":
+		pct_label.text = "%d%%" % int(clamp(dist / SPACE_LEN, 0.0, 1.0) * 100.0)
+	elif level == "sky" and state in ["play", "chute"]:
 		pct_label.text = "ALT %d m" % int(max(0.0, sky_alt() if state == "play" else chute_alt))
 	else:
 		pct_label.text = "%d%%" % int(clamp(dist / LEVEL_LEN, 0.0, 1.0) * 100.0) if state == "play" else ""
@@ -11456,11 +14679,17 @@ func _process(dt: float) -> void:
 const SUNRISE := Vector3(-20, 118, 0)
 
 func _update_atmosphere() -> void:
+	if state == "rainbow":
+		_rainbow_atmosphere()
+		return
 	if under:
 		_under_atmosphere()
 		return
 	if deep:
 		_deep_atmosphere()
+		return
+	if space:
+		_space_atmosphere()
 		return
 	var p: float = clamp(dist / LEVEL_LEN, 0.0, 1.0)
 	var p1: float = clamp((p - 0.12) / 0.12, 0.0, 1.0)
@@ -11487,6 +14716,12 @@ func _update_atmosphere() -> void:
 # until it's the end of the world: a blood-red, black sky, dim red sun, the lava the brightest
 # thing left
 func _bike_atmosphere() -> void:
+	if bigfoot:
+		_bf_atmosphere()
+		return
+	if geode:
+		_geo_atmosphere()
+		return
 	if rl_root != null:
 		_void_sky()
 		return
@@ -11535,10 +14770,9 @@ func _bike_atmosphere() -> void:
 		sun.light_energy = lerpf(sun.light_energy, sun_base() * 0.85 + flash * 1.5, cw)
 		env.ambient_light_energy = lerpf(env.ambient_light_energy, amb_base() * 1.1 + 0.6, cw)
 
-# sky light filling the shade; ultra's PBR lighting has no wrap-around, so it needs more
+# sky light filling the shade
 func amb_base() -> float:
-	var a: float = {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style]
-	return maxf(a, 0.9) if ultra else a
+	return {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style]
 
 func fog_base() -> float:
 	if level == "sky":
@@ -11916,6 +15150,8 @@ func _update_things(dt: float) -> void:
 	things = keep
 
 func _update_camera(dt: float) -> void:
+	if state == "rainbow":
+		return     # _update_rainbow flies the camera up the bridge
 	if level == "sky" and state == "skyintro":
 		_skyintro_cam(dt)
 		return

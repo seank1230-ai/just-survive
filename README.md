@@ -24,6 +24,8 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
 - The menu shows a live preview of the level you pick, playing in the background as you flip through levels.
 - Next level setting: *In order* plays earthquake, tsunami, skydive, volcano escape, the road home in story order from the level you pick. *Surprise me* plays the rest in a random order, so you never know which disaster comes next. Saved between sessions.
 - The skydive has three endings, chosen by which level comes next: the volcano erupts (leads straight into the dirt-bike escape), an earthquake rips the valley apart as you land (leads into the earthquake level), or a meteor hits the ocean and a tsunami pours down the valley (leads into the kayak). With Surprise me on, a skydive that ends the run picks one of the three at random. Test flags: `--skyend --endquake`, `--skyend --endtsunami`.
+- Secret level in the skydive: sometimes a rip in space-time tears open far ahead and an alien ship flies out of it. Steer into it and you and your buddy fall through into deep space: dodge asteroids, wrecked satellites and alien saucers on the way to a black hole feeding on a pulsar. It pulls you both in (spaghettified down a tunnel of light, through the event horizon) and the rip spits you back out over the valley, erupting in the sky as you parachute down, land and find the dirt bike. Test flags: `--rift`, `--space`, `--spaceend`.
+- Android test builds check GitHub for a newer build and offer "Update available" on the menu. Publish one with `tools/publish-test-build.ps1`.
 - Haptics via `Input.vibrate_handheld` (works on Android; iOS support is limited)
 - Completion %
 
