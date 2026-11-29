@@ -334,6 +334,58 @@ void fragment() {
 }
 """
 
+# ultra: modern physically based look on top of any palette - no custom light model, so the
+# engine's own PBR lighting, shadows, SSAO/SSIL/SSR, glow and tonemapping do the work
+const ULTRA_COMMON := """
+varying vec3 wp;
+varying vec3 wn;
+vec2 box_uv(vec3 p, vec3 n) {
+	vec3 a = abs(n);
+	if (a.y > a.x && a.y > a.z) return p.xz;
+	if (a.x > a.z) return p.zy;
+	return p.xy;
+}
+"""
+
+const ULTRA_SHADER := """
+shader_type spatial;
+uniform sampler2D tex : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform vec4 tint : source_color = vec4(1.0);
+uniform float tex_scale = 0.5;
+uniform float tex_amt = 0.3;
+uniform float emit = 0.0;
+uniform float rough = 0.8;
+uniform float metal = 0.0;
+%s
+void vertex() {
+	wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	wn = (MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz;
+}
+void fragment() {
+	vec2 uv = box_uv(wp, wn) * tex_scale;
+	// the base detail plus a finer layer, so surfaces hold up close to the camera
+	float d = mix(texture(tex, uv).r, texture(tex, uv * 3.7 + 0.31).r, 0.35);
+	vec3 c = tint.rgb * mix(1.0, d * 1.12, 0.45);
+	ALBEDO = c;
+	ROUGHNESS = clamp(rough + (d - 0.85) * 0.5, 0.04, 1.0);
+	METALLIC = metal;
+	EMISSION = c * emit;
+}
+"""
+
+const ULTRA_POST_SHADER := """
+shader_type canvas_item;
+uniform vec2 res = vec2(1080.0, 1920.0);
+void fragment() {
+	vec3 c = texture(TEXTURE, UV).rgb;
+	float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	c = mix(vec3(l), c, 1.08);
+	vec2 q = UV - 0.5;
+	c *= 1.0 - dot(q, q) * 0.45;
+	COLOR = vec4(c, 1.0);
+}
+"""
+
 # palettes per look; the vars below are filled from PAL[style] in _ready
 var PAL := {
 	"cel": {
@@ -383,6 +435,7 @@ var PAL := {
 }
 var style := "cel"
 var lite := false              # Light detail: lower render resolution, fewer objects
+var ultra := false             # Ultra detail: modern PBR lighting, shadows, SSAO/SSR, glow (desktop)
 var detail_btn: Button
 var FOG: Array
 var SKY_TOP: Array
@@ -643,6 +696,62 @@ func _ready() -> void:
 		retry_level = "bike"
 	if "--car" in args:
 		retry_level = "car"
+	var deep_at := -1.0
+	for a in args:
+		if a == "--deep":
+			deep_at = 0.0
+		elif a == "--deephole":
+			deep_at = -2.0
+		elif a.begins_with("--deepat="):
+			deep_at = float(a.get_slice("=", 1))
+	if deep_at != -1.0:
+		# test: into the deep, partway through it, or paddling straight at a building with a hole
+		retry_level = "tsunami"
+		_start()
+		state = "play"
+		chase = 12.0
+		if deep_at == -2.0:
+			_clear_things()
+			next_z = -1e9
+			_spawn_topple(-dist - 70.0)
+			var td: Dictionary = things[things.size() - 1]
+			if not td.hole:
+				td["hole"] = true
+				_squid_arm(td, td.n, td.hh, td.len * 2.0)
+			px = td.hx
+		else:
+			_start_deep()
+			jt = 0.69
+			_update_deepfall(0.02)
+			if deep_at > 0.0:
+				dist = LEVEL_LEN * deep_at
+				deep_said = _deep_zone(dist)
+				next_z = -dist - 40.0
+				next_tree_z = -dist + 16.0
+				_fill_scenery()
+	var under_at := -1.0
+	for a in args:
+		if a == "--under":
+			under_at = 0.0
+		elif a == "--underend":
+			under_at = 0.92
+		elif a.begins_with("--underat="):
+			under_at = float(a.get_slice("=", 1))
+	if under_at >= 0.0:
+		# test: straight into the secret underworld, optionally partway through it
+		retry_level = "quake"
+		_start()
+		if state == "cine":
+			_finish_cine()
+		_start_under()
+		jt = 0.69
+		_update_underfall(0.02)
+		if under_at > 0.0:
+			dist = LEVEL_LEN * under_at
+			under_said = _under_zone(dist)
+			next_z = -dist - 40.0
+			next_tree_z = -dist + 16.0
+			_fill_scenery()
 	if "--skyend" in args:
 		retry_level = "sky"
 		_start()
@@ -712,6 +821,7 @@ func _load_style() -> void:
 	if cfg.load("user://style.cfg") == OK:
 		style = cfg.get_value("look", "style", style)
 		lite = cfg.get_value("look", "lite", lite)
+		ultra = cfg.get_value("look", "ultra", false) and not lite
 		difficulty = cfg.get_value("look", "difficulty", difficulty)
 		surprise = cfg.get_value("look", "surprise", surprise)
 	for a in OS.get_cmdline_user_args():
@@ -720,14 +830,22 @@ func _load_style() -> void:
 			"--cel": style = "cel"
 			"--pastel": style = "pastel"
 			"--retro": style = "retro"
-			"--lite": lite = true
-			"--full": lite = false
+			"--lite":
+				lite = true
+				ultra = false
+			"--full":
+				lite = false
+				ultra = false
+			"--ultra":
+				lite = false
+				ultra = true
 
 func _save_and_reload(key: String, value) -> void:
 	var cfg := ConfigFile.new()
 	cfg.load("user://style.cfg")
 	cfg.set_value("look", "style", style)
 	cfg.set_value("look", "lite", lite)
+	cfg.set_value("look", "ultra", ultra)
 	cfg.set_value("look", "difficulty", difficulty)
 	cfg.set_value("look", key, value)
 	cfg.save("user://style.cfg")
@@ -736,8 +854,17 @@ func _save_and_reload(key: String, value) -> void:
 func _toggle_style() -> void:
 	_save_and_reload("style", {"cel": "ps1", "ps1": "pastel", "pastel": "retro", "retro": "cel"}.get(style, "cel"))
 
+# Light -> Full -> Ultra -> Light
 func _toggle_detail() -> void:
-	_save_and_reload("lite", not lite)
+	if lite:
+		lite = false
+		ultra = false
+	elif not ultra:
+		ultra = true
+	else:
+		lite = true
+		ultra = false
+	_save_and_reload("lite", lite)
 
 # ---------------------------------------------------------------- render target
 func _build_viewport() -> void:
@@ -747,10 +874,10 @@ func _build_viewport() -> void:
 	svc = SubViewportContainer.new()
 	svc.set_anchors_preset(Control.PRESET_FULL_RECT)
 	svc.stretch = true
-	svc.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if style in ["ps1", "retro"] else CanvasItem.TEXTURE_FILTER_LINEAR
+	svc.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST if style in ["ps1", "retro"] and not ultra else CanvasItem.TEXTURE_FILTER_LINEAR
 	svc.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	var ps := Shader.new()
-	ps.code = {"cel": CEL_POST_SHADER, "ps1": PSX_POST_SHADER, "pastel": PASTEL_POST_SHADER, "retro": RETRO_POST_SHADER}[style]
+	ps.code = ULTRA_POST_SHADER if ultra else {"cel": CEL_POST_SHADER, "ps1": PSX_POST_SHADER, "pastel": PASTEL_POST_SHADER, "retro": RETRO_POST_SHADER}[style]
 	post_mat = ShaderMaterial.new()
 	post_mat.shader = ps
 	svc.material = post_mat
@@ -758,7 +885,11 @@ func _build_viewport() -> void:
 	var svp := SubViewport.new()
 	svp.own_world_3d = true
 	svp.msaa_3d = Viewport.MSAA_DISABLED
-	if style not in ["ps1", "retro"] and not lite:
+	if ultra:
+		svp.msaa_3d = Viewport.MSAA_4X
+		svp.use_debanding = true
+		RenderingServer.directional_soft_shadow_filter_set_quality(RenderingServer.SHADOW_QUALITY_SOFT_HIGH)
+	elif style not in ["ps1", "retro"] and not lite:
 		svp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	svp.handle_input_locally = false
 	svc.add_child(svp)
@@ -770,7 +901,7 @@ func _build_viewport() -> void:
 func _on_resize() -> void:
 	var vs := get_viewport().get_visible_rect().size
 	# cel wants full resolution for crisp ink (~640 rows in Light detail); ps1 renders at ~360 rows
-	var rows := 360.0 if style == "ps1" else (360.0 if style == "retro" else (640.0 if lite else 100000.0))
+	var rows := 100000.0 if ultra else (360.0 if style == "ps1" else (360.0 if style == "retro" else (640.0 if lite else 100000.0)))
 	var shrink := maxi(1, int(round(vs.y / rows)))
 	svc.stretch_shrink = shrink
 	post_mat.set_shader_parameter("res", vs / shrink)
@@ -831,13 +962,25 @@ func _mat(c: Color, kind: String = "noise", scale: float = 0.5, emit: float = 0.
 		return mats[key]
 	if toon_shader == null:
 		toon_shader = Shader.new()
-		toon_shader.code = {"cel": TOON_SHADER % TOON_COMMON, "ps1": PSX_SHADER % PSX_VERTEX, "pastel": TOON_SHADER % SOFT_COMMON, "retro": RETRO_SHADER % RETRO_COMMON}[style]
+		if ultra:
+			toon_shader.code = ULTRA_SHADER % ULTRA_COMMON
+		else:
+			toon_shader.code = {"cel": TOON_SHADER % TOON_COMMON, "ps1": PSX_SHADER % PSX_VERTEX, "pastel": TOON_SHADER % SOFT_COMMON, "retro": RETRO_SHADER % RETRO_COMMON}[style]
 	var m := ShaderMaterial.new()
 	m.shader = toon_shader
 	m.set_shader_parameter("tex", _tex(kind))
 	m.set_shader_parameter("tint", c)
 	m.set_shader_parameter("tex_scale", scale)
 	m.set_shader_parameter("emit", emit)
+	if ultra:
+		# how shiny each kind of surface is: glossy paint, wet-looking water, matte bark and rock
+		var rm: Array = {"metal": [0.28, 0.35], "water": [0.06, 0.0], "skin": [0.55, 0.0], "windows": [0.3, 0.2],
+			"asphalt": [0.75, 0.0], "planks": [0.7, 0.0]}.get(kind, [0.85, 0.0])
+		m.set_shader_parameter("rough", rm[0])
+		m.set_shader_parameter("metal", rm[1])
+		m.set_shader_parameter("emit", emit * 1.6)
+		mats[key] = m
+		return m
 	if style == "pastel":
 		m.set_shader_parameter("tex_amt", 0.07)
 	if style == "retro" and level != "sky":
@@ -882,7 +1025,7 @@ func _mi(mesh: Mesh, pos: Vector3, m: Material, parent: Node = null, ink: bool =
 	if parent == null:
 		parent = world
 	parent.add_child(mi)
-	if ink and style == "cel":
+	if ink and style == "cel" and not ultra:
 		var o := MeshInstance3D.new()
 		o.mesh = _ink_mesh(mesh)
 		o.material_override = _ink()
@@ -978,11 +1121,27 @@ func _build_world() -> void:
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style]
+	env.ambient_light_energy = amb_base()
 	env.fog_enabled = true
 	env.fog_light_color = FOG[0]
 	env.fog_density = fog_base()
 	env.fog_sky_affect = 0.35
+	if ultra:
+		env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+		env.tonemap_exposure = 1.05
+		env.glow_enabled = true
+		env.glow_intensity = 0.55
+		env.glow_bloom = 0.04
+		env.glow_hdr_threshold = 1.0
+		env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
+		env.ssao_enabled = true
+		env.ssao_radius = 1.2
+		env.ssao_intensity = 1.6
+		env.ssil_enabled = true
+		env.ssr_enabled = true
+		env.ssr_max_steps = 48
+		env.adjustment_enabled = true
+		env.adjustment_saturation = 1.1
 	var we := WorldEnvironment.new()
 	we.environment = env
 	world.add_child(we)
@@ -992,7 +1151,11 @@ func _build_world() -> void:
 	sun.rotation_degrees = SUNRISE
 	sun.light_color = Color(1.0, 0.84, 0.62)
 	sun.light_energy = sun_base()
-	sun.shadow_enabled = false
+	sun.shadow_enabled = ultra
+	if ultra:
+		sun.directional_shadow_max_distance = 140.0
+		sun.shadow_blur = 1.2
+		sun.shadow_bias = 0.05
 	world.add_child(sun)
 
 	cam = Camera3D.new()
@@ -1021,7 +1184,10 @@ func _build_world() -> void:
 	rm.subdivide_width = 2
 	rm.subdivide_depth = 130
 	var rs := Shader.new()
-	rs.code = {"cel": CEL_ROAD_SHADER % TOON_COMMON, "ps1": PSX_ROAD_SHADER % PSX_VERTEX, "pastel": CEL_ROAD_SHADER % SOFT_COMMON, "retro": CEL_ROAD_SHADER.replace("filter_linear_mipmap", "filter_nearest").replace("* 1.15, 0.2)", "* 1.25, 0.48)") % RETRO_COMMON}[style]
+	if ultra:
+		rs.code = (CEL_ROAD_SHADER % ULTRA_COMMON).replace("render_mode specular_disabled;", "").replace("ROUGHNESS = 1.0;", "ROUGHNESS = 0.78;")
+	else:
+		rs.code = {"cel": CEL_ROAD_SHADER % TOON_COMMON, "ps1": PSX_ROAD_SHADER % PSX_VERTEX, "pastel": CEL_ROAD_SHADER % SOFT_COMMON, "retro": CEL_ROAD_SHADER.replace("filter_linear_mipmap", "filter_nearest").replace("* 1.15, 0.2)", "* 1.25, 0.48)") % RETRO_COMMON}[style]
 	var road_m := ShaderMaterial.new()
 	road_m.shader = rs
 	road_m.set_shader_parameter("tex", _tex("asphalt"))
@@ -1152,7 +1318,10 @@ func _build_chase() -> void:
 func _water_mat() -> ShaderMaterial:
 	var sh := Shader.new()
 	sh.code = WATER_SHADER % {"cel": TOON_COMMON, "ps1": PSX_VERTEX, "pastel": SOFT_COMMON, "retro": RETRO_COMMON}[style]
-	if style == "retro":
+	if ultra:
+		# glossy, reflective water (screen-space reflections pick up the sky and buildings)
+		sh.code = (WATER_SHADER % ULTRA_COMMON).replace("render_mode specular_disabled;", "").replace("ROUGHNESS = 0.7;", "ROUGHNESS = mix(0.04, 0.6, f); SPECULAR = 0.6;")
+	elif style == "retro":
 		sh.code = sh.code.replace("filter_linear_mipmap", "filter_nearest")
 	var m := ShaderMaterial.new()
 	m.shader = sh
@@ -1898,10 +2067,31 @@ func _add_thing(t: String, n: Node3D, x: float, z: float, hw: float, ln: float =
 	things.append(d)
 	return d
 
+# where a fallen trunk (built by _fallen_redwood from ta to tb) crosses the line at x:
+# [world z of its centre line, height of its centre line, its radius there]
+func _trunk_at(d: Dictionary, x: float) -> Array:
+	var a: Vector3 = d.ta
+	var b: Vector3 = d.tb
+	var t: float = clamp((x - a.x) / (b.x - a.x), 0.0, 1.0)
+	var c: Vector3 = a.lerp(b, t)
+	return [d.z + c.z, c.y, d.tr * (1.0 - 0.62 * t)]
+
 # ---------------------------------------------------------------- roadside scenery
 func _fill_scenery() -> void:
 	var ahead: float = 60.0 if lite else 90.0
 	while next_tree_z > -dist - ahead:
+		if under:
+			if next_tree_z < -LEVEL_LEN + 0.5:
+				break
+			_spawn_under_seg(next_tree_z)
+			next_tree_z -= UNDER_SEG
+			continue
+		if deep:
+			if next_tree_z < -LEVEL_LEN - 40.0:
+				break
+			_spawn_deep_seg(next_tree_z)
+			next_tree_z -= DEEP_SEG
+			continue
 		if level == "quake":
 			if next_tree_z < -LEVEL_LEN + 8.0:
 				break
@@ -2304,6 +2494,10 @@ func _spawn_row(z: float) -> float:
 	var p: float = clamp(dist / LEVEL_LEN, 0.0, 1.0)
 	var r := randf()
 	var x := randf_range(-LANE_LIMIT, LANE_LIMIT)
+	if under:
+		return _spawn_under_row(z)
+	if deep:
+		return _spawn_deep_row(z)
 	if level == "tsunami":
 		if r < 0.18:
 			_spawn_topple(z)
@@ -2341,8 +2535,13 @@ func _spawn_row(z: float) -> float:
 		# a whole redwood down across the road, roots at one wall, canopy at the other: jump it
 		var sgn := -1.0 if randf() < 0.5 else 1.0
 		var lg := _node(Vector3(0, 0, z))
-		_fallen_redwood(lg, Vector3(sgn * 9.4, 0.75, randf_range(-0.6, 0.6)), Vector3(-sgn * 13.0, 0.55, randf_range(-1.5, 1.5)), 0.95)
-		_add_thing("log", lg, 0, z, SPAN * 0.5, 0.5, 0.95)
+		var la := Vector3(sgn * 9.4, 0.75, randf_range(-0.6, 0.6))
+		var lb := Vector3(-sgn * 13.0, 0.55, randf_range(-1.5, 1.5))
+		_fallen_redwood(lg, la, lb, 0.95)
+		var ld := _add_thing("log", lg, 0, z, SPAN * 0.5, 0.5, 0.95)
+		ld["ta"] = la
+		ld["tb"] = lb
+		ld["tr"] = 0.95
 	elif r < 0.42:
 		_spawn_car(z)
 	elif r < 0.62:
@@ -2351,10 +2550,15 @@ func _spawn_row(z: float) -> float:
 		# a redwood that fell but hung up on the far wall: its trunk leans across at head height, slide under
 		var sgn2 := -1.0 if randf() < 0.5 else 1.0
 		var beam := _node(Vector3(0, 0, z))
-		_fallen_redwood(beam, Vector3(sgn2 * 9.4, 1.1, randf_range(-0.5, 0.5)), Vector3(-sgn2 * 9.8, 2.9, randf_range(-1.2, 1.2)), 0.8, false)
+		var ba := Vector3(sgn2 * 9.4, 1.1, randf_range(-0.5, 0.5))
+		var bb := Vector3(-sgn2 * 9.8, 2.9, randf_range(-1.2, 1.2))
+		_fallen_redwood(beam, ba, bb, 0.8, false)
 		var rubble := _mi(_rock_mesh(1.2), Vector3(-sgn2 * 9.4, 0.6, 0), _mat(ROCK, "noise", 1.2), beam)
 		rubble.scale = Vector3(1.4, 0.8, 1.6)
-		_add_thing("beam", beam, 0, z, 30)
+		var bd := _add_thing("beam", beam, 0, z, 30)
+		bd["ta"] = ba
+		bd["tb"] = bb
+		bd["tr"] = 0.8
 	elif r < 0.9 and health < max_hp():
 		var kit := _node(Vector3(x, 0.8, z))
 		_box(Vector3(0.8, 0.8, 0.8), Vector3.ZERO, _mat(Color8(240, 236, 226), "skin", 2.0), kit)
@@ -2602,6 +2806,887 @@ func _update_cave(d: Dictionary, dt: float, pz: float) -> void:
 		d.e = 1.0 - pow(1.0 - d.k, 3.0)
 		d.drop.rotation.x = -atan(CAVE_D / CAVE_LD) * d.e
 
+# ---------------------------------------------------------------- secret level: the underworld
+# Ride a collapsing road slab down into the cave under the valley and you fall through into a
+# secret level: the world of the mole people, caverns of stalagmites and shafts of light, an
+# underground lake, and at last a cave mouth in the sea cliff where you jump for the kayak.
+# It runs on the quake level's rules (level stays "quake"); `under` swaps the world around you.
+var under := false
+var under_built := false
+var under_said := 0
+var under_lamp: OmniLight3D = null
+var under_water_m: ShaderMaterial = null
+const UNDER_SEG := 8.0
+
+# 0 the mole people, 1 the caverns, 2 the underground lake, 3 the way out
+func _under_zone(d: float) -> int:
+	var p := d / LEVEL_LEN
+	if p < 0.32:
+		return 0
+	if p < 0.64:
+		return 1
+	if p < 0.93:
+		return 2
+	return 3
+
+func _under_look(zone: int) -> Dictionary:
+	match zone:
+		0:
+			return {"rock": Color8(120, 68, 44), "floor": Color8(82, 50, 36), "form": Color8(150, 92, 60), "hw": 10.0, "ceil": 13.0}
+		1:
+			return {"rock": Color8(146, 124, 100), "floor": Color8(164, 144, 114), "form": Color8(228, 214, 184), "hw": 9.0, "ceil": 10.0}
+		2:
+			return {"rock": Color8(132, 88, 58), "floor": Color8(96, 74, 58), "form": Color8(220, 176, 124), "hw": 15.0, "ceil": 11.0}
+	return {"rock": Color8(118, 104, 90), "floor": Color8(110, 98, 86), "form": Color8(150, 136, 120), "hw": 12.0, "ceil": 9.0}
+
+func _start_under() -> void:
+	state = "underfall"
+	jt = 0.0
+	under_built = false
+	vx = 0.0
+	_say("SECRET PASSAGE!")
+	cap_t = 2.0
+	shake = 1.0
+	a_hits.append([0.0, 4.0])
+	a_thumps.append([0.0, 1.6, 0.0])
+	Input.vibrate_handheld(300)
+
+# tumbling down a shaft into the dark, then the underworld fades up around you
+func _update_underfall(dt: float) -> void:
+	jt += dt
+	shake = maxf(shake - dt, 0.3)
+	if not under_built:
+		dist += 5.0 * dt
+		py -= 9.0 * dt
+		black_rect.color = Color(0, 0, 0, clampf(jt / 0.6, 0.0, 1.0))
+		if jt >= 0.7:
+			_build_under()
+		return
+	black_rect.color = Color(0, 0, 0, clampf(1.0 - (jt - 1.0) / 0.8, 0.0, 1.0))
+	if jt >= 1.8:
+		black_rect.color = Color(0, 0, 0, 0)
+		state = "play"
+		_say("THE WORLD OF THE MOLE PEOPLE")
+		cap_t = 3.0
+
+func _build_under() -> void:
+	under_built = true
+	_clear_things()
+	under = true
+	under_said = 0
+	# finding the secret patches you up a little
+	health = mini(health + 1, max_hp())
+	dist = 0.0
+	px = 0.0
+	py = 0.0
+	vy = 0.0
+	vx = 0.0
+	jumps = 0
+	ground_h = 0.0
+	chase = 22.0
+	next_z = -45.0
+	next_tree_z = 16.0
+	tree_i = 0
+	ruptured = true
+	climaxed = false
+	tr_dur = 0.0
+	tr_env = 0.0
+	next_tr = 5.0
+	boulder_t = 4.0
+	road.visible = false
+	ground.visible = false
+	for w in side_walls:
+		w.visible = false
+	wall.visible = false
+	clouds.visible = false
+	sea.visible = true
+	# the daylight comes from the way out, low and golden, straight ahead
+	sun.rotation_degrees = Vector3(-16, 172, 0)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	if under_lamp == null:
+		under_lamp = OmniLight3D.new()
+		under_lamp.light_color = Color(1.0, 0.86, 0.66)
+		under_lamp.light_energy = 0.9
+		under_lamp.omni_range = 15.0
+		under_lamp.position = Vector3(0, 0.3, -1.5)
+		cam.add_child(under_lamp)
+	under_lamp.visible = true
+	_build_under_mouth()
+	_fill_scenery()
+
+# the cave's own air: warm and smoky by the mole people, pale in the caverns, cold over the
+# lake, then daylight pouring in at the mouth
+func _under_atmosphere() -> void:
+	var p: float = clamp(dist / LEVEL_LEN, 0.0, 1.0)
+	var fogs := [Color8(78, 34, 16), Color8(52, 48, 44), Color8(30, 26, 30)]
+	var ambs := [Color8(176, 100, 62), Color8(156, 150, 140), Color8(112, 106, 124)]
+	var k1 := _smooth((p - 0.30) / 0.06)
+	var k2 := _smooth((p - 0.62) / 0.06)
+	# the air clears first so the bright opening shows at the end of the tunnel, then daylight
+	# floods in over the last stretch
+	var clear := _smooth((p - 0.84) / 0.1)
+	var out := _smooth((p - 0.92) / 0.08)
+	var fog_out := _smooth((p - 0.97) / 0.03)
+	if state == "jump":
+		out = 1.0
+		fog_out = 1.0
+	var fc: Color = (fogs[0] as Color).lerp(fogs[1], k1).lerp(fogs[2], k2)
+	var amb: Color = (ambs[0] as Color).lerp(ambs[1], k1).lerp(ambs[2], k2)
+	env.fog_light_color = fc.lerp(Color8(250, 232, 196), fog_out)
+	env.fog_density = lerpf(lerpf(0.016, 0.004, clear), fog_base() * 0.6, fog_out)
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = amb.lerp(Color8(255, 240, 222), out)
+	env.ambient_light_energy = lerpf(1.1, 1.0, out) + flash * 0.9
+	sky_mat.sky_horizon_color = fc.lerp(Color8(246, 222, 170), out)
+	sky_mat.ground_horizon_color = fc.lerp(Color8(200, 190, 160), out)
+	sky_mat.sky_top_color = fc.darkened(0.5).lerp(Color8(96, 150, 214), out).lerp(Color(1, 1, 1), flash * 0.5)
+	sun.light_color = Color(1.0, 0.86, 0.62)
+	sun.light_energy = lerpf(0.08, sun_base(), out) + flash * 1.5
+
+# one 8 m stretch of cave: floor, walls, ceiling and whatever lives in this part of it
+func _spawn_under_seg(z: float) -> void:
+	tree_i += 1
+	var zone := _under_zone(-z + UNDER_SEG * 0.5)
+	var lk := _under_look(zone)
+	var hw: float = lk.hw
+	var ch: float = lk.ceil + sin(z * 0.07) * 1.5
+	var rock := _mat(lk.rock, "strata", 0.25)
+	var form := _mat(lk.form, "noise", 0.8)
+	var seg := _node(Vector3(0, 0, z - UNDER_SEG * 0.5))
+	var L := UNDER_SEG + 0.3
+	if zone == 2:
+		# a rock causeway across black, still water
+		_box(Vector3(11.6, 1.0, L), Vector3(0, -0.5, 0), _mat(lk.floor, "dirt", 0.5), seg)
+		if under_water_m == null:
+			under_water_m = _water_mat()
+			under_water_m.set_shader_parameter("deep", Color8(8, 10, 14))
+			under_water_m.set_shader_parameter("shallow", Color8(26, 30, 34))
+			under_water_m.set_shader_parameter("foam", Color8(52, 46, 40))
+		var wm := PlaneMesh.new()
+		wm.size = Vector2(hw - 5.8, L)
+		for s in [-1.0, 1.0]:
+			_mi(wm, Vector3(s * (5.8 + (hw - 5.8) * 0.5), -0.45, 0), under_water_m, seg, false)
+	else:
+		_box(Vector3(hw * 2.0, 1.0, L), Vector3(0, -0.5, 0), _mat(lk.floor, "dirt", 0.5), seg)
+	for s in [-1.0, 1.0]:
+		_box(Vector3(2.0, ch + 1.0, L), Vector3(s * (hw + 1.0), ch * 0.5, 0), rock, seg)
+		for k in 2:
+			var r := randf_range(1.0, 2.4)
+			var lump := _mi(_rock_mesh(r), Vector3(s * (hw - r * 0.3), randf_range(0.2, ch * 0.7), randf_range(-3.5, 3.5)), rock, seg)
+			lump.rotation = Vector3(randf(), randf() * TAU, randf())
+	_box(Vector3(hw * 2.0 + 4.0, 1.0, L), Vector3(0, ch + 0.5, 0), rock, seg)
+	# stalactites, thickest over the lake
+	for k in (3 if zone == 0 or zone == 3 else 7):
+		var sl := randf_range(0.8, 3.2 if zone == 2 else 2.2)
+		var st := _mi(_cone(randf_range(0.15, 0.45), sl, 5), Vector3(randf_range(-hw + 0.5, hw - 0.5), ch - sl * 0.5, randf_range(-3.8, 3.8)), rock if zone == 0 else form, seg, false)
+		st.rotation.x = PI
+	match zone:
+		0:
+			# the mole people's village: torches, mud-dome huts, folk watching you pass
+			var s0 := -1.0 if tree_i % 2 == 0 else 1.0
+			if tree_i % 3 == 0:
+				_under_torch(seg, Vector3(s0 * (hw - 0.4), 1.6, randf_range(-2.0, 2.0)))
+			if randf() < 0.5:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var mp := _mole_person(Vector3(s * randf_range(6.6, hw - 1.2), 0, randf_range(-3.0, 3.0)), randf_range(0.9, 1.15), seg)
+				mp.rotation.y = randf_range(-0.5, 0.5)
+			if tree_i % 4 == 1:
+				var hs := -s0
+				var hm := SphereMesh.new()
+				hm.radius = 2.0
+				hm.height = 3.0
+				hm.radial_segments = 9
+				hm.rings = 5
+				var hx := hs * (hw - 2.2)
+				_mi(hm, Vector3(hx, 0.3, 0), _mat(Color8(104, 70, 50), "dirt", 0.6), seg)
+				_box(Vector3(0.3, 1.5, 1.0), Vector3(hx - hs * 1.95, 0.75, 0), _mat(Color8(16, 10, 8)), seg)
+				_box(Vector3(0.05, 0.9, 0.5), Vector3(hx - hs * 2.12, 0.75, 0), _mat(Color8(255, 150, 60), "skin", 1.0, 2.0), seg)
+			if randf() < 0.4:
+				var cs := -1.0 if randf() < 0.5 else 1.0
+				_box(Vector3(0.22, 0.05, L * 0.8), Vector3(cs * randf_range(6.0, 8.0), 0.02, 0), _lava_mat(Color8(255, 120, 40), 1.6), seg)
+		1:
+			# stalagmites along the sides, and light falling from holes in the roof
+			for k in randi_range(2, 4):
+				var s := -1.0 if randf() < 0.5 else 1.0
+				_stalagmite(seg, Vector3(s * randf_range(5.8, hw - 0.5), 0, randf_range(-3.5, 3.5)), randf_range(1.5, 5.5), form)
+			if tree_i % 5 == 0:
+				var sx := randf_range(-hw + 2.0, hw - 2.0)
+				var shaft := _mi(_cyl(1.4, ch, 10), Vector3(sx, ch * 0.5, 0), _nofog(Color(1.0, 0.98, 0.9, 0.09)), seg, false)
+				shaft.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				var pool := _mi(_cyl(1.5, 0.04, 12), Vector3(sx, 0.03, 0), _nofog(Color(1.0, 0.97, 0.85, 0.35)), seg, false)
+				pool.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+				_mi(_cyl(1.5, 0.04, 12), Vector3(sx, ch - 0.02, 0), _nofog(Color(1.0, 1.0, 0.95, 1.0)), seg, false)
+				if not lite:
+					var sl2 := OmniLight3D.new()
+					sl2.light_color = Color(1.0, 0.97, 0.88)
+					sl2.light_energy = 2.0
+					sl2.omni_range = 9.0
+					sl2.position = Vector3(sx, 1.5, 0)
+					seg.add_child(sl2)
+		2:
+			# stone columns standing in the water, lit warm and cold from below
+			if randf() < 0.6:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var cx := s * randf_range(7.5, hw - 1.5)
+				_column(seg, Vector3(cx, -0.45, randf_range(-3.0, 3.0)), ch + 0.45, form)
+				if not lite and tree_i % 2 == 0:
+					var cl := OmniLight3D.new()
+					cl.light_color = Color(1.0, 0.6, 0.3) if tree_i % 4 == 0 else Color(0.5, 0.7, 1.0)
+					cl.light_energy = 3.0
+					cl.omni_range = 10.0
+					cl.position = Vector3(cx - s * 1.5, 0.3, 0)
+					seg.add_child(cl)
+		3:
+			for k in 2:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var bm := _mi(_rock_mesh(randf_range(0.6, 1.4)), Vector3(s * randf_range(6.5, hw - 1.0), 0.3, randf_range(-3.0, 3.0)), rock, seg)
+				bm.rotation = Vector3(randf(), randf() * TAU, randf())
+	_add_thing("scenery", seg, 0, z - UNDER_SEG * 0.5, 0)
+
+func _under_torch(parent: Node3D, pos: Vector3) -> void:
+	_mi(_cyl(0.06, 0.9, 5), pos, _mat(Color8(70, 48, 34), "bark", 1.0), parent, false)
+	_mi(_cone(0.18, 0.5, 5), pos + Vector3(0, 0.65, 0), _mat(Color8(255, 130, 40), "skin", 1.0, 2.5), parent, false)
+	if not lite:
+		var l := OmniLight3D.new()
+		l.light_color = Color(1.0, 0.6, 0.3)
+		l.light_energy = 2.4
+		l.omni_range = 12.0
+		l.position = pos + Vector3(0, 0.9, 0)
+		parent.add_child(l)
+
+func _stalagmite(parent: Node3D, pos: Vector3, h: float, m: Material) -> void:
+	_mi(_cone(h * 0.2 + 0.15, h, 6), pos + Vector3(0, h * 0.5, 0), m, parent)
+	if h > 2.0:
+		var s2 := h * randf_range(0.4, 0.6)
+		_mi(_cone(s2 * 0.2 + 0.1, s2, 5), pos + Vector3(h * 0.12, s2 * 0.5, h * 0.08), m, parent)
+
+# a stalagmite and a stalactite grown together into one column
+func _column(parent: Node3D, pos: Vector3, h: float, m: Material) -> void:
+	_mi(_cone(1.0, h * 0.55, 7), pos + Vector3(0, h * 0.275, 0), m, parent)
+	var top := _mi(_cone(0.9, h * 0.55, 7), pos + Vector3(0, h - h * 0.275, 0), m, parent)
+	top.rotation.x = PI
+	_mi(_cyl(0.22, h * 0.5, 6), pos + Vector3(0, h * 0.5, 0), m, parent)
+
+# one of the mole people: ragged robe, hunched back, a big bald knobbly head, huge pale eyes
+# and long clawed arms reaching out. Faces +z.
+func _mole_person(pos: Vector3, sc: float, parent: Node3D = null) -> Node3D:
+	var m := Node3D.new()
+	m.position = pos
+	m.scale = Vector3.ONE * sc
+	(parent if parent != null else world).add_child(m)
+	var skin := _mat(Color8(150, 118, 92), "noise", 1.6)
+	var robe := _mat(Color8(64, 46, 40), "noise", 1.0)
+	var dark := _mat(Color8(30, 22, 20))
+	var white := _mat(Color8(240, 236, 222), "skin", 1.0, 0.6)
+	_mi(_cone(0.46, 1.15, 6), Vector3(0, 0.575, 0), robe, m)
+	var back := _mi(_rock_mesh(0.42), Vector3(0, 1.18, -0.06), skin, m)
+	back.scale = Vector3(1.0, 1.0, 0.95)
+	var head := SphereMesh.new()
+	head.radius = 0.3
+	head.height = 0.62
+	head.radial_segments = 8
+	head.rings = 5
+	_mi(head, Vector3(0, 1.52, 0.12), skin, m)
+	for i in 4:
+		_box(Vector3(0.36 - i * 0.05, 0.05, 0.07), Vector3(0, 1.73 - i * 0.035, 0.2 - i * 0.12), skin, m)
+	for sx in [-1.0, 1.0]:
+		_mi(_ball(0.1, 8), Vector3(sx * 0.12, 1.55, 0.36), white, m, false)
+		_mi(_ball(0.045, 6), Vector3(sx * 0.12, 1.55, 0.45), dark, m, false)
+		var arm := _mi(_cyl(0.07, 0.75, 5), Vector3(sx * 0.36, 1.05, 0.22), skin, m)
+		arm.rotation.x = -1.1
+		for c in 3:
+			var cl := _mi(_cone(0.03, 0.2, 4), Vector3(sx * 0.36 + (c - 1) * 0.05, 0.9, 0.6), dark, m, false)
+			cl.rotation.x = PI * 0.5
+	_box(Vector3(0.14, 0.03, 0.02), Vector3(0, 1.4, 0.4), dark, m)
+	return m
+
+# the way out: a wide, low arch in the sea cliff, autumn woods on the headlands either side and
+# across the water, and the sun blazing low in the opening
+func _build_under_mouth() -> void:
+	var z0 := -LEVEL_LEN
+	var root := _node(Vector3(0, 0, z0))
+	var rock := _mat(Color8(118, 104, 90), "strata", 0.25)
+	var rock_d := _mat(Color8(92, 80, 70), "strata", 0.25)
+	_box(Vector3(80, 80, 3), Vector3(-47, 0, 1.5), rock, root)
+	_box(Vector3(80, 80, 3), Vector3(47, 0, 1.5), rock, root)
+	_box(Vector3(14.2, 40, 3), Vector3(0, 28.5, 1.5), rock, root)
+	_box(Vector3(14.2, 50, 3), Vector3(0, -25.0, 1.5), rock, root)
+	# rough the opening's edges into an arch
+	for i in 11:
+		var a := PI * float(i) / 10.0
+		var r := randf_range(1.6, 2.6)
+		var lump := _mi(_rock_mesh(r), Vector3(cos(a) * 7.4, 0.6 + sin(a) * 8.2, randf_range(-0.5, 1.0)), rock, root)
+		lump.rotation = Vector3(randf(), randf() * TAU, randf())
+	var grass := _mat(Color8(150, 150, 70), "needles", 0.4)
+	for s in [-1.0, 1.0]:
+		_box(Vector3(40, 14, 70), Vector3(s * 30.0, -7.0, -35.0), rock_d, root)
+		_box(Vector3(40, 0.6, 70), Vector3(s * 30.0, 0.3, -35.0), grass, root)
+		for k in 10:
+			_autumn_tree(root, Vector3(s * randf_range(12.0, 40.0), 0.6, randf_range(-6.0, -66.0)), randf_range(5.0, 10.0))
+	_box(Vector3(260, 10, 60), Vector3(0, -6.0, -150.0), rock_d, root)
+	_box(Vector3(260, 0.6, 60), Vector3(0, -0.7, -150.0), grass, root)
+	for k in (16 if lite else 34):
+		_autumn_tree(root, Vector3(randf_range(-110.0, 110.0), -0.4, randf_range(-125.0, -175.0)), randf_range(7.0, 14.0))
+	# a sunburst where the sun sits in the sky
+	var star := Node3D.new()
+	root.add_child(star)
+	star.position = sun.global_transform.basis.z * 160.0 + Vector3(0, 0, -20)
+	_mi(_soft_ball(Color(1.0, 0.96, 0.82, 0.95)), Vector3.ZERO, null, star, false).scale = Vector3.ONE * 7.0
+	var ray_m := _nofog(Color(1.0, 0.97, 0.86, 0.5))
+	for i in 16:
+		var ray := _mi(BoxMesh.new(), Vector3.ZERO, ray_m, star, false)
+		var ln := 34.0 if i % 2 == 0 else 20.0
+		(ray.mesh as BoxMesh).size = Vector3(0.6, ln, 0.1)
+		ray.rotation.z = TAU * float(i) / 16.0
+		ray.position = Vector3(-sin(ray.rotation.z), cos(ray.rotation.z), 0) * ln * 0.5
+		ray.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_add_thing("scenery", root, 0, z0, 0, 0.0)
+
+func _autumn_tree(parent: Node3D, pos: Vector3, h: float) -> void:
+	var cols := [Color8(232, 150, 40), Color8(214, 90, 36), Color8(240, 196, 60), Color8(120, 150, 60)]
+	_mi(_cyl(h * 0.035, h * 0.6, 5), pos + Vector3(0, h * 0.3, 0), _mat(Color8(80, 62, 50), "bark", 1.0), parent, false)
+	var c: Color = cols[randi() % cols.size()]
+	for k in 3:
+		var b := _mi(_rock_mesh(h * 0.22), pos + Vector3(randf_range(-0.6, 0.6) * h * 0.15, h * (0.6 + k * 0.12), randf_range(-0.6, 0.6) * h * 0.15), _mat(c, "needles", 0.5), parent, false)
+		b.rotation.y = randf() * TAU
+
+# the obstacles down here
+func _spawn_under_row(z: float) -> float:
+	if -z > LEVEL_LEN - 70.0:
+		return 20.0
+	var zone := _under_zone(-z)
+	var r := randf()
+	var x := randf_range(-LANE_LIMIT + 0.5, LANE_LIMIT - 0.5)
+	# health is more plentiful down here than up top
+	if health < max_hp() and randf() < 0.25:
+		var kit := _node(Vector3(x, 0.8, z))
+		_box(Vector3(0.8, 0.8, 0.8), Vector3.ZERO, _mat(Color8(240, 236, 226), "skin", 2.0), kit)
+		_box(Vector3(0.84, 0.2, 0.84), Vector3.ZERO, _mat(Color8(210, 44, 40), "skin", 2.0), kit)
+		_box(Vector3(0.2, 0.84, 0.84), Vector3.ZERO, _mat(Color8(210, 44, 40), "skin", 2.0), kit)
+		_add_thing("medkit", kit, x, z, 0.8)
+		return 0.0
+	match zone:
+		0:
+			if r < 0.45:
+				_under_mole_cross(z)
+			elif r < 0.75:
+				_under_stalagmite(z, zone, x)
+			else:
+				_under_drip(z, zone)
+		1:
+			if r < 0.4:
+				_under_stalagmite(z, zone, x)
+				_under_stalagmite(z - randf_range(5.0, 9.0), zone, clampf(x + randf_range(-4.0, 4.0), -LANE_LIMIT, LANE_LIMIT))
+				return 9.0
+			elif r < 0.75:
+				_under_drip(z, zone)
+			else:
+				_under_mole_cross(z)
+		_:
+			if r < 0.45:
+				var n := _node(Vector3(x, 0, z))
+				var lk := _under_look(zone)
+				_column(n, Vector3.ZERO, lk.ceil, _mat(lk.form, "noise", 0.8))
+				var d := _add_thing("rock", n, x, z, 0.75, 0.9, 99.0)
+				d["why"] = "You ran into a stone column."
+				d["keep"] = true
+			elif r < 0.75:
+				_under_drip(z, zone)
+			else:
+				_under_stalagmite(z, zone, x)
+	return 0.0
+
+# a knee-high cluster of stalagmites: jump it
+func _under_stalagmite(z: float, zone: int, x: float) -> void:
+	var lk := _under_look(zone)
+	var n := _node(Vector3(x, 0, z))
+	var m := _mat(lk.form, "noise", 0.8)
+	_mi(_cone(0.75, 1.5, 6), Vector3(0, 0.75, 0), m, n)
+	_mi(_cone(0.35, 0.9, 5), Vector3(0.45, 0.45, 0.2), m, n)
+	_mi(_cone(0.3, 0.7, 5), Vector3(-0.4, 0.35, -0.25), m, n)
+	var d := _add_thing("rock", n, x, z, 0.7, 0.8, 1.3)
+	d["why"] = "You ran into a stalagmite. Jump over them."
+
+# a low rock bridge across the cave, fringed with stalactites: duck under it
+func _under_drip(z: float, zone: int) -> void:
+	var lk := _under_look(zone)
+	var root := _node(Vector3(0, 0, z))
+	var w: float = lk.hw * 2.0
+	_box(Vector3(w, 1.2, 1.4), Vector3(0, 3.0, 0), _mat(lk.rock, "strata", 0.25), root)
+	var form := _mat(lk.form, "noise", 0.8)
+	for i in int(w / 0.7):
+		var l := randf_range(0.5, 1.0)
+		var c := _mi(_cone(randf_range(0.12, 0.22), l, 5), Vector3(-w * 0.5 + 0.35 + i * 0.7 + randf_range(-0.15, 0.15), 2.4 - l * 0.5, randf_range(-0.6, 0.6)), form, root, i % 3 == 0)
+		c.rotation.x = PI
+	_add_thing("drip", root, 0, z, w * 0.5, 0.8, 0.0)
+
+# one of the mole people steps out and shuffles across the path as you come up
+func _under_mole_cross(z: float) -> void:
+	var s := -1.0 if randf() < 0.5 else 1.0
+	var m := _mole_person(Vector3(s * 7.0, 0, z), 1.0)
+	m.rotation.y = -s * PI * 0.5
+	var d := _add_thing("mole", m, s * 7.0, z, 0.6, 0.6, 1.8)
+	d["side"] = s
+	d["k"] = -1.0
+	d["go_at"] = randf_range(18.0, 30.0)
+	d["v"] = randf_range(3.5, 5.0)
+	d["ph"] = 0.0
+
+# ---------------------------------------------------------------- secret level: the deep
+# Paddle into the hole in a big fallen building and you're pulled down into the drowned world
+# under the flood: the kingdom of the merpeople (coral, kelp, sunken ruins, light from the
+# surface), then the dark trench of the squid people, then up for air - where the seaplane
+# finds you. Runs on the tsunami's rules (level stays "tsunami"); a kraken wearing a shell of
+# shipwreck junk takes the wave's place behind you.
+var deep := false
+var deep_pending := false
+var deep_built := false
+var deep_said := 0
+var deep_lamp: OmniLight3D = null
+var kraken: Node3D = null
+var kraken_arms: Array = []
+const DEEP_SEG := 8.0
+const DEEP_FLOOR := -6.0
+
+# 0 the merpeople, 1 the squid people's trench, 2 up to the surface
+func _deep_zone(d: float) -> int:
+	var p := d / LEVEL_LEN
+	if p < 0.48:
+		return 0
+	if p < 0.9:
+		return 1
+	return 2
+
+func _start_deep() -> void:
+	state = "deepfall"
+	jt = 0.0
+	deep_built = false
+	vx = 0.0
+	boost = 0.0
+	_say("INTO THE BUILDING!")
+	cap_t = 2.0
+	shake = 1.0
+	a_hits.append([0.0, 4.0])
+	a_thumps.append([0.0, 1.4, 0.0])
+	Input.vibrate_handheld(300)
+
+func _update_deepfall(dt: float) -> void:
+	jt += dt
+	shake = maxf(shake - dt, 0.2)
+	if not deep_built:
+		dist += 4.0 * dt
+		black_rect.color = Color(0, 0, 0, clampf(jt / 0.6, 0.0, 1.0))
+		if jt >= 0.7:
+			_build_deep()
+		return
+	black_rect.color = Color(0, 0, 0, clampf(1.0 - (jt - 1.0) / 0.8, 0.0, 1.0))
+	if jt >= 1.8:
+		black_rect.color = Color(0, 0, 0, 0)
+		state = "play"
+		_say("THE FLOODED TOWER: HOME OF THE MERPEOPLE")
+		cap_t = 3.0
+
+func _build_deep() -> void:
+	deep_built = true
+	_clear_things()
+	deep = true
+	deep_said = 0
+	dist = 0.0
+	px = 0.0
+	py = 0.0
+	vx = 0.0
+	chase = 22.0
+	boost = 0.0
+	brace = false
+	whirl_pull = 0.0
+	next_z = -45.0
+	next_tree_z = 16.0
+	tree_i = 0
+	# still in the kayak, still on the water - but inside the building now (and out of the rain)
+	if is_instance_valid(dust):
+		dust.visible = false
+	water.visible = true
+	wave.visible = false
+	clouds.visible = false
+	out_of_kayak = false
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	if deep_lamp == null:
+		deep_lamp = OmniLight3D.new()
+		deep_lamp.light_color = Color(1.0, 0.95, 0.85)
+		deep_lamp.light_energy = 0.6
+		deep_lamp.omni_range = 14.0
+		deep_lamp.position = Vector3(0, 0.2, -1.5)
+		cam.add_child(deep_lamp)
+	deep_lamp.visible = true
+	if kraken == null:
+		_build_kraken()
+	kraken.visible = true
+	kraken.position = Vector3(0, -1.6, -dist + chase + 7.0)
+	_build_deep_exit()
+	_fill_scenery()
+
+# out through the far side of the building into the open flood again, and the seaplane
+func _surface_from_deep() -> void:
+	flash = 1.2
+	next_tree_z = -dist + 40.0
+	_set_level("tsunami")
+	chase = 14.0
+	_say("YOU'RE OUT!")
+	a_hits.append([0.0, 3.0])
+	_start_rescue()
+
+func _deep_atmosphere() -> void:
+	var p: float = clamp(dist / LEVEL_LEN, 0.0, 1.0)
+	var k1 := _smooth((p - 0.45) / 0.07)
+	var up := _smooth((p - 0.88) / 0.12)
+	# dim office light by the merpeople, near-dark and purple on the squid people's floors,
+	# daylight from the broken far wall at the end
+	var fc: Color = Color8(118, 126, 128).lerp(Color8(40, 32, 60), k1).lerp(Color8(190, 206, 212), up)
+	env.fog_light_color = fc
+	# thick enough that the corridor fades out instead of ending, and the sky is all fog
+	env.fog_density = lerpf(0.03, 0.012, up)
+	env.fog_sky_affect = 1.0
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color8(206, 200, 184).lerp(Color8(120, 96, 170), k1).lerp(Color8(230, 236, 240), up)
+	env.ambient_light_energy = lerpf(1.0, 0.85, k1) + flash * 0.9
+	sky_mat.sky_horizon_color = fc
+	sky_mat.ground_horizon_color = fc
+	sky_mat.sky_top_color = fc.lightened(0.2 + 0.3 * up)
+	sun.light_color = Color(1.0, 0.95, 0.88)
+	sun.light_energy = lerpf(0.2, sun_base(), up) + flash * 1.5
+
+# the kraken swims after you; its arms never stop moving
+func _update_deep_fx(dt: float) -> void:
+	var tt := Time.get_ticks_msec() * 0.001
+	kraken.position = Vector3(sin(tt * 0.6) * 1.5, -1.6 + sin(tt * 1.3) * 0.4, -dist + chase + 7.0)
+	for i in kraken_arms.size():
+		var arm: Node3D = kraken_arms[i]
+		arm.rotation.x = -0.25 + sin(tt * 2.2 + i * 0.8) * 0.35
+		arm.rotation.z = sin(tt * 1.7 + i * 1.3) * 0.25
+	var uz := _deep_zone(dist)
+	if uz > deep_said:
+		deep_said = uz
+		_say(["", "THE SQUID PEOPLE'S FLOORS", "DAYLIGHT! GET OUT OF THE BUILDING!"][uz])
+		cap_t = 2.6
+
+# one 8 m stretch of the flooded building: walls with windows and doors, a ceiling of tiles and
+# strip lights, and whatever is floating or living on this floor
+const DEEP_HW := 9.0
+func _spawn_deep_seg(z: float) -> void:
+	tree_i += 1
+	var zone := _deep_zone(-z + DEEP_SEG * 0.5)
+	var seg := _node(Vector3(0, 0, z - DEEP_SEG * 0.5))
+	var L := DEEP_SEG + 0.3
+	var hw := DEEP_HW if zone != 2 else 13.0
+	var ch := 4.6 if zone == 0 else (4.0 if zone == 1 else 11.0)
+	var wall_c: Color = Color8(206, 198, 182) if zone == 0 else (Color8(92, 84, 104) if zone == 1 else Color8(214, 210, 200))
+	var wall := _mat(wall_c, "noise", 0.4)
+	var trim := _mat(Color8(70, 66, 70), "metal", 1.0)
+	var dark := _mat(Color8(18, 16, 20))
+	# outside wall (left): a row of windows full of grey daylight; inside wall (right): doors
+	_box(Vector3(0.4, ch + 3.0, L), Vector3(-hw - 0.2, ch * 0.5 - 1.5, 0), wall, seg)
+	_box(Vector3(0.4, ch + 3.0, L), Vector3(hw + 0.2, ch * 0.5 - 1.5, 0), wall, seg)
+	if zone != 1 or tree_i % 3 == 0:
+		var pane := _mat(Color8(196, 214, 222), "skin", 1.0, 1.1 if zone != 1 else 0.5)
+		_box(Vector3(0.05, 2.0, L * 0.7), Vector3(-hw + 0.02, 2.0, 0), pane, seg)
+		_box(Vector3(0.12, 2.2, 0.25), Vector3(-hw + 0.05, 2.0, L * 0.4), trim, seg)
+	if tree_i % 2 == 0:
+		_box(Vector3(0.06, 2.2, 1.1), Vector3(hw - 0.02, 0.9, randf_range(-2.5, 2.5)), dark, seg)
+	# skirting tide-line of grime where the water came up to
+	_box(Vector3(0.06, 0.25, L), Vector3(-hw + 0.03, 0.15, 0), _mat(Color8(60, 70, 62)), seg)
+	_box(Vector3(0.06, 0.25, L), Vector3(hw - 0.03, 0.15, 0), _mat(Color8(60, 70, 62)), seg)
+	if zone != 2:
+		# the ceiling: tiles, a strip light (some dead), and cables hanging where tiles fell
+		_box(Vector3(hw * 2.0 + 0.8, 0.3, L), Vector3(0, ch + 0.15, 0), _mat(Color8(226, 222, 212) if zone == 0 else Color8(70, 64, 84), "noise", 0.3), seg)
+		var lit := randf() < (0.7 if zone == 0 else 0.2)
+		for lx in [-4.0, 4.0]:
+			_box(Vector3(0.5, 0.06, 2.6), Vector3(lx, ch - 0.03, 0), _mat(Color8(250, 250, 240), "skin", 1.0, 2.2 if lit else 0.0), seg)
+		if lit and tree_i % 2 == 0 and not lite:
+			var ol := OmniLight3D.new()
+			ol.light_color = Color(0.95, 0.98, 1.0)
+			ol.light_energy = 1.6
+			ol.omni_range = 9.0
+			ol.position = Vector3(0, ch - 0.6, 0)
+			seg.add_child(ol)
+		if randf() < 0.4:
+			var gap := randf_range(-6.0, 6.0)
+			_box(Vector3(1.2, 0.05, 1.2), Vector3(gap, ch - 0.01, randf_range(-2.0, 2.0)), dark, seg)
+			for c in 3:
+				var cab := _mi(_cyl(0.02, randf_range(0.8, 2.0), 4), Vector3(gap + randf_range(-0.5, 0.5), ch - 0.8, randf_range(-1.0, 1.0)), dark, seg, false)
+				cab.rotation.z = randf_range(-0.3, 0.3)
+	else:
+		# the atrium: tall, the glass roof smashed open, daylight pouring down
+		for k in 2:
+			var s := -1.0 if k == 0 else 1.0
+			_box(Vector3(0.3, 0.3, L), Vector3(s * hw * 0.5, ch, 0), trim, seg)
+		if tree_i % 2 == 0:
+			var shaft := _mi(_cyl(2.2, ch + 2.0, 10), Vector3(randf_range(-6.0, 6.0), ch * 0.5, 0), _nofog(Color(1.0, 0.98, 0.9, 0.08)), seg, false)
+			shaft.rotation.z = 0.2
+			shaft.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# square columns holding the floors up
+	if tree_i % 2 == 1:
+		for s in [-1.0, 1.0]:
+			_box(Vector3(0.8, ch + 2.0, 0.8), Vector3(s * (hw - 1.6), ch * 0.5 - 1.0, 0), wall, seg)
+	match zone:
+		0:
+			# offices: cubicle walls, desks and chairs adrift, paper everywhere; merpeople at home
+			var grey := _mat(Color8(120, 126, 134), "noise", 0.6)
+			var wood := _mat(Color8(150, 112, 76), "planks", 1.0)
+			for k in randi_range(1, 3):
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var part := _box(Vector3(0.1, 1.3, randf_range(1.5, 3.0)), Vector3(s * randf_range(6.0, hw - 0.8), 0.3, randf_range(-3.0, 3.0)), grey, seg)
+				part.rotation = Vector3(randf_range(-0.2, 0.2), randf_range(-0.6, 0.6), randf_range(-0.3, 0.3))
+			if randf() < 0.6:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var desk := _box(Vector3(1.6, 0.08, 0.8), Vector3(s * randf_range(5.8, hw - 1.0), 0.06, randf_range(-3.0, 3.0)), wood, seg)
+				desk.rotation.y = randf() * TAU
+			for k in randi_range(2, 5):
+				var paper := _box(Vector3(0.21, 0.005, 0.3), Vector3(randf_range(-hw + 1.0, hw - 1.0), 0.04, randf_range(-3.8, 3.8)), _mat(Color8(244, 242, 236), "skin", 1.0), seg)
+				paper.rotation.y = randf() * TAU
+			if randf() < 0.35:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var mp := _merperson(Vector3(s * randf_range(6.2, hw - 1.0), -0.9, randf_range(-3.0, 3.0)), randf_range(0.9, 1.1), seg)
+				mp.rotation.y = randf_range(-0.6, 0.6) - s * 0.5
+		1:
+			# the squid people's floors: lights out, walls slimed with glowing growths and egg clusters
+			var glows := [Color8(60, 240, 230), Color8(250, 90, 200), Color8(140, 120, 255)]
+			for k in randi_range(3, 6):
+				var s := -1.0 if randf() < 0.5 else 1.0
+				_mi(_ball(randf_range(0.08, 0.22), 6), Vector3(s * (hw - 0.1), randf_range(0.3, ch - 0.3), randf_range(-3.8, 3.8)), _mat(glows[randi() % glows.size()], "skin", 1.0, 3.0), seg, false)
+			if randf() < 0.35:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var eggs := Vector3(s * (hw - 0.3), randf_range(1.0, 3.0), randf_range(-3.0, 3.0))
+				for e in 7:
+					_mi(_ball(randf_range(0.12, 0.2), 6), eggs + Vector3(0, randf_range(-0.4, 0.4), randf_range(-0.4, 0.4)), _mat(Color8(230, 170, 190), "skin", 1.0, 0.6), seg, false)
+			if tree_i % 3 == 0 and not lite:
+				var gl := OmniLight3D.new()
+				gl.light_color = Color(0.6, 0.4, 1.0) if tree_i % 2 == 0 else Color(0.3, 1.0, 0.9)
+				gl.light_energy = 2.2
+				gl.omni_range = 10.0
+				gl.position = Vector3(randf_range(-6.0, 6.0), 1.2, 0)
+				seg.add_child(gl)
+			if randf() < 0.4:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var sp := _squidperson(Vector3(s * randf_range(6.2, hw - 1.0), -1.2, randf_range(-3.0, 3.0)), randf_range(1.0, 1.25), seg)
+				sp.rotation.y = randf_range(-0.5, 0.5) - s * 0.5
+			if randf() < 0.2:
+				# a jammed-open lift door with a black shaft behind it
+				_box(Vector3(0.08, 2.4, 1.6), Vector3(hw - 0.04, 1.0, 0), _mat(Color8(150, 150, 156), "metal", 1.0), seg)
+				_box(Vector3(0.06, 2.4, 0.7), Vector3(hw - 0.08, 1.0, 0), dark, seg)
+		2:
+			if randf() < 0.4:
+				var s := -1.0 if randf() < 0.5 else 1.0
+				var palm_pot := _mi(_cyl(0.5, 0.8, 8), Vector3(s * randf_range(6.0, 11.0), 0.1, 0), _mat(Color8(90, 84, 80), "noise", 1.0), seg)
+				palm_pot.rotation.z = randf_range(-0.4, 0.4)
+	_add_thing("scenery", seg, 0, z - DEEP_SEG * 0.5, 0)
+
+# the far end: the outside wall blown open, the flood and the daylight beyond
+func _build_deep_exit() -> void:
+	var z0 := -LEVEL_LEN
+	var root := _node(Vector3(0, 0, z0))
+	var wall := _mat(Color8(214, 210, 200), "windows", 0.5)
+	_box(Vector3(20, 20, 0.6), Vector3(-15.5, 8.0, 0), wall, root)
+	_box(Vector3(20, 20, 0.6), Vector3(15.5, 8.0, 0), wall, root)
+	_box(Vector3(11.2, 12, 0.6), Vector3(0, 11.5, 0), wall, root)
+	for i in 12:
+		var a := PI * float(i) / 11.0
+		var chunk := _box(Vector3(randf_range(0.6, 1.2), randf_range(0.4, 0.9), 0.7), Vector3(cos(a) * 5.4, 0.3 + sin(a) * 5.2, 0), wall, root)
+		chunk.rotation = Vector3(randf_range(-0.4, 0.4), randf_range(-0.4, 0.4), a + randf_range(-0.3, 0.3))
+	for k in 6:
+		var bar := _mi(_cyl(0.03, randf_range(0.8, 1.6), 4), Vector3(randf_range(-5.0, 5.0), randf_range(4.0, 5.4), 0.2), _mat(Color8(90, 60, 40), "metal", 2.0), root, false)
+		bar.rotation = Vector3(randf_range(0.6, 1.4), 0, randf_range(-0.4, 0.4))
+	_add_thing("scenery", root, 0, z0, 0, 0.0)
+
+# a merperson: scaly green-teal, a crest of fins over the head, long webbed arms and a fish tail
+# in place of legs. Faces +z.
+func _merperson(pos: Vector3, sc: float, parent: Node3D = null) -> Node3D:
+	var m := Node3D.new()
+	m.position = pos
+	m.scale = Vector3.ONE * sc
+	(parent if parent != null else world).add_child(m)
+	var skin := _mat(Color8(64, 124, 110), "noise", 2.0)
+	var fin := _mat(Color8(40, 96, 100), "noise", 1.0)
+	var dark := _mat(Color8(10, 16, 18), "skin", 1.0, 0.2)
+	var torso := _mi(_rock_mesh(0.34), Vector3(0, 0.9, 0), skin, m)
+	torso.scale = Vector3(1.0, 1.5, 0.75)
+	var head := _mi(_ball(0.22, 8), Vector3(0, 1.45, 0.05), skin, m)
+	head.scale = Vector3(0.9, 1.15, 1.0)
+	for i in 5:
+		var c := _mi(_cone(0.06, 0.38, 4), Vector3(0, 1.64 - i * 0.05, 0.12 - i * 0.09), fin, m, false)
+		c.rotation.x = -0.6 - i * 0.2
+	for sx in [-1.0, 1.0]:
+		_mi(_ball(0.045, 6), Vector3(sx * 0.08, 1.48, 0.22), dark, m, false)
+		var arm := _mi(_cyl(0.05, 0.7, 5), Vector3(sx * 0.32, 0.95, 0.12), skin, m)
+		arm.rotation = Vector3(-1.0, 0, sx * 0.3)
+		_box(Vector3(0.2, 0.02, 0.22), Vector3(sx * 0.38, 0.72, 0.42), fin, m)
+		var gill := _mi(_cone(0.05, 0.3, 4), Vector3(sx * 0.2, 1.42, -0.02), fin, m, false)
+		gill.rotation.z = -sx * 1.2
+	for i in 5:
+		var r := 0.27 - i * 0.045
+		_mi(_ball(r, 7), Vector3(0, 0.45 - i * 0.24, -0.08 - i * 0.14), skin, m)
+	var tail := _box(Vector3(0.8, 0.04, 0.4), Vector3(0, -0.72, -0.82), fin, m)
+	tail.rotation.x = 0.5
+	var dorsal := _mi(_cone(0.12, 0.5, 4), Vector3(0, 1.0, -0.28), fin, m, false)
+	dorsal.rotation.x = -0.8
+	return m
+
+# a squid person: pale and spotted red, a bulb of a head crowned with curling tentacles, one huge
+# pale-blue eye and one small dark one, and tentacles for arms and legs. Faces +z.
+func _squidperson(pos: Vector3, sc: float, parent: Node3D = null) -> Node3D:
+	var m := Node3D.new()
+	m.position = pos
+	m.scale = Vector3.ONE * sc
+	(parent if parent != null else world).add_child(m)
+	var skin := _mat(Color8(236, 196, 176), "skin", 1.0)
+	var red := _mat(Color8(206, 80, 76), "noise", 2.0)
+	var white := _mat(Color8(240, 244, 248), "skin", 1.0, 0.4)
+	var blue := _mat(Color8(110, 190, 240), "skin", 1.0, 0.8)
+	var dark := _mat(Color8(20, 14, 14))
+	var body := _mi(_taper(0.14, 0.24, 0.9, 6), Vector3(0, 1.3, 0), skin, m)
+	body.scale.z = 0.8
+	_mi(_ball(0.2, 7), Vector3(0, 0.85, 0), skin, m)
+	var head := _mi(_ball(0.3, 9), Vector3(0, 2.0, 0.02), red, m)
+	head.scale = Vector3(1.0, 1.15, 0.95)
+	_mi(_ball(0.14, 8), Vector3(0.1, 2.02, 0.24), white, m, false)
+	_mi(_ball(0.08, 6), Vector3(0.11, 2.02, 0.33), blue, m, false)
+	_mi(_ball(0.04, 6), Vector3(0.11, 2.02, 0.39), dark, m, false)
+	_mi(_ball(0.06, 6), Vector3(-0.15, 2.06, 0.22), _mat(Color8(120, 80, 30), "skin", 1.0, 0.3), m, false)
+	for i in 4:
+		var a := -0.9 + i * 0.6
+		_bead_tentacle(m, Vector3(sin(a) * 0.2, 2.25, -0.05), Vector3(sin(a) * 0.6, 1.0, -0.2), Vector3(sin(a) * 0.15, -0.25, 0.05), 6, 0.06, 0.1, red)
+	for sx in [-1.0, 1.0]:
+		_bead_tentacle(m, Vector3(sx * 0.24, 1.65, 0.0), Vector3(sx * 0.6, -0.5, 0.5), Vector3(0, -0.2, 0.08), 9, 0.07, 0.12, red)
+		_bead_tentacle(m, Vector3(sx * 0.12, 0.8, 0.0), Vector3(sx * 0.3, -1.0, 0.05), Vector3(sx * 0.12, -0.02, 0.0), 8, 0.08, 0.11, skin)
+	return m
+
+# a chain of shrinking beads that bends a little more at every bead
+func _bead_tentacle(parent: Node3D, a: Vector3, dir: Vector3, curl: Vector3, n: int, r0: float, step: float, m: Material) -> void:
+	var p := a
+	var d := dir.normalized()
+	for i in n:
+		_mi(_ball(r0 * (1.0 - float(i) / n * 0.7), 6), p, m, parent, false)
+		p += d * step
+		d = (d + curl).normalized()
+
+# the thing behind you: a huge purple octopus wearing a heap of shipwreck junk like a hermit
+# crab's shell, glowing yellow eyes, a round mouth ringed with teeth, eight arms reaching.
+# Faces -z, toward you.
+func _build_kraken() -> void:
+	kraken = _node(Vector3.ZERO)
+	kraken_arms.clear()
+	var skin := _mat(Color8(118, 66, 118), "noise", 1.0)
+	var belly := _mat(Color8(196, 110, 126), "noise", 1.0)
+	var glow := _mat(Color8(255, 220, 70), "skin", 1.0, 2.5)
+	var dark := _mat(Color8(20, 8, 14))
+	var head := _mi(_ball(3.2, 14), Vector3(0, 3.2, 0), skin, kraken)
+	head.scale = Vector3(1.1, 1.0, 1.0)
+	for sx in [-1.0, 1.0]:
+		_mi(_ball(0.5, 10), Vector3(sx * 1.4, 3.8, -2.75), glow, kraken, false)
+		_box(Vector3(0.12, 0.6, 0.1), Vector3(sx * 1.4, 3.8, -3.2), dark, kraken)
+		var brow := _box(Vector3(1.2, 0.3, 0.6), Vector3(sx * 1.4, 4.4, -2.6), skin, kraken)
+		brow.rotation.z = -sx * 0.35
+	var mouth := _mi(_ball(1.0, 12), Vector3(0, 2.2, -2.9), dark, kraken, false)
+	mouth.scale = Vector3(1.0, 1.0, 0.4)
+	for i in 10:
+		var a := TAU * float(i) / 10.0
+		var tooth := _mi(_cone(0.12, 0.45, 4), Vector3(cos(a) * 0.85, 2.2 + sin(a) * 0.85, -3.15), _mat(Color8(250, 244, 220), "skin", 1.0), kraken, false)
+		tooth.rotation.z = a + PI * 0.5
+	# the shell of junk: crates, barrels, a ship's lantern, an anchor and a trident
+	var wood := _mat(Color8(130, 92, 56), "planks", 1.0)
+	var iron := _mat(Color8(80, 84, 90), "metal", 1.0)
+	for i in 9:
+		var jp := Vector3(randf_range(-2.4, 2.4), randf_range(5.4, 7.2), randf_range(-1.6, 2.2))
+		if i % 3 == 0:
+			var bar := _mi(_cyl(0.5, 1.1, 8), jp, wood, kraken)
+			bar.rotation = Vector3(randf(), randf(), randf())
+		else:
+			var crate := _box(Vector3.ONE * randf_range(0.8, 1.4), jp, wood, kraken)
+			crate.rotation = Vector3(randf_range(-0.6, 0.6), randf(), randf_range(-0.6, 0.6))
+	_mi(_ball(0.3, 8), Vector3(1.6, 7.0, -0.6), _mat(Color8(255, 200, 90), "skin", 1.0, 3.0), kraken, false)
+	var shaft := _mi(_cyl(0.08, 5.0, 5), Vector3(-1.8, 8.0, 0.4), iron, kraken)
+	shaft.rotation.z = 0.35
+	for k in 3:
+		var prong := _mi(_cone(0.1, 0.7, 4), Vector3(-1.8 - 0.85 + (k - 1) * 0.25, 10.4, 0.4), iron, kraken)
+		prong.rotation.z = 0.35
+	var anchor := _box(Vector3(0.2, 2.2, 0.2), Vector3(2.2, 6.6, 1.2), iron, kraken)
+	anchor.rotation.z = -0.5
+	# eight arms: each a pivot under the head with a tapering, curling arm baked into it
+	for i in 8:
+		var a := -PI * 0.15 + PI * 1.3 * float(i) / 7.0
+		var piv := Node3D.new()
+		piv.position = Vector3(cos(a) * 2.0, 1.0, -sin(a) * 1.2 - 0.6)
+		kraken.add_child(piv)
+		kraken_arms.append(piv)
+		var out := Vector3(cos(a) * 0.9, -0.15, -1.0).normalized()
+		var p := Vector3.ZERO
+		var r := 0.55
+		for s in 7:
+			var nxt := p + out * 1.4
+			_along(_taper(r, r * 0.8, 1.45, 6), p, nxt, skin if s % 2 == 0 else belly, piv)
+			p = nxt
+			r *= 0.8
+			out = (out + Vector3(cos(a) * 0.15, 0.12, 0.05)).normalized()
+	kraken.visible = false
+
+# the obstacles down here
+func _spawn_deep_row(z: float) -> float:
+	if -z > LEVEL_LEN - 50.0:
+		return 20.0
+	var zone := _deep_zone(-z)
+	var r := randf()
+	var x := randf_range(-LANE_LIMIT + 0.5, LANE_LIMIT - 0.5)
+	if health < max_hp() and randf() < 0.1:
+		var kit := _node(Vector3(x, 0.5, z))
+		_box(Vector3(0.8, 0.8, 0.8), Vector3.ZERO, _mat(Color8(240, 236, 226), "skin", 2.0), kit)
+		_box(Vector3(0.84, 0.2, 0.84), Vector3.ZERO, _mat(Color8(210, 44, 40), "skin", 2.0), kit)
+		_box(Vector3(0.2, 0.84, 0.84), Vector3.ZERO, _mat(Color8(210, 44, 40), "skin", 2.0), kit)
+		_add_thing("medkit", kit, x, z, 0.8)
+		return 0.0
+	if r < 0.35:
+		# someone swims across your path
+		var s := -1.0 if randf() < 0.5 else 1.0
+		var holder := _node(Vector3(s * 7.0, 0, z))
+		if zone == 0:
+			_merperson(Vector3(0, -0.9, 0), 1.0, holder)
+		else:
+			_squidperson(Vector3(0, -1.2, 0), 0.95, holder)
+		holder.rotation.y = -s * PI * 0.5
+		var d := _add_thing("mole", holder, s * 7.0, z, 0.6, 0.6, 1.8)
+		d["side"] = s
+		d["k"] = -1.0
+		d["go_at"] = randf_range(18.0, 30.0)
+		d["v"] = randf_range(3.5, 5.0)
+		d["ph"] = 0.0
+		d["why"] = "A merperson dragged you under. Steer around them." if zone == 0 else "A squid person wrapped you in its tentacles. Steer around them."
+	elif r < 0.62:
+		# a fallen air duct sagging across the corridor, cables dangling: duck under it (down)
+		var root := _node(Vector3(0, 0, z))
+		var duct := _box(Vector3(DEEP_HW * 2.0, 0.6, 0.9), Vector3(0, 1.2, 0), _mat(Color8(170, 174, 180), "metal", 1.0), root)
+		duct.rotation.z = randf_range(-0.03, 0.03)
+		for i in 8:
+			var cab := _mi(_cyl(0.025, randf_range(0.15, 0.35), 4), Vector3(randf_range(-7.0, 7.0), 0.82, randf_range(-0.3, 0.3)), _mat(Color8(30, 28, 30)), root, false)
+			cab.rotation.z = randf_range(-0.4, 0.4)
+		var d := _add_thing("drip", root, 0, z, DEEP_HW, 0.8, 0.0)
+		d["why"] = "A fallen air duct knocked you out of the kayak. Duck under them (down)."
+	else:
+		# office furniture adrift: a desk on end, a filing cabinet, a vending machine
+		var n := _node(Vector3(x, 0, z))
+		var kind := randi() % 3
+		if kind == 0:
+			var desk := _box(Vector3(1.6, 0.8, 0.8), Vector3(0, 0.3, 0), _mat(Color8(150, 112, 76), "planks", 1.0), n)
+			desk.rotation = Vector3(randf_range(-0.3, 0.3), randf() * TAU, randf_range(-0.4, 0.4))
+		elif kind == 1:
+			var cab := _box(Vector3(0.6, 1.4, 0.7), Vector3(0, 0.3, 0), _mat(Color8(130, 136, 140), "metal", 1.0), n)
+			cab.rotation = Vector3(randf_range(-0.3, 0.3), randf() * TAU, randf_range(-0.3, 0.3))
+		else:
+			var vm := _box(Vector3(1.0, 1.9, 0.8), Vector3(0, 0.5, 0), _mat(Color8(200, 50, 46), "metal", 1.0), n)
+			vm.rotation = Vector3(randf_range(-0.2, 0.2), randf() * TAU, randf_range(-0.3, 0.3))
+			_box(Vector3(0.7, 1.0, 0.05), Vector3(0, 0.3, 0.42), _mat(Color8(220, 240, 255), "skin", 1.0, 1.2), vm)
+		var d := _add_thing("rock", n, x, z, 0.75, 0.8, 99.0)
+		d["why"] = "You crashed into floating office furniture."
+		d["keep"] = true
+	return 0.0
+
 func _spawn_car(z: float) -> void:
 	var x := randf_range(1.2, 3.8) * (-1.0 if randf() < 0.5 else 1.0)
 	var car := _node(Vector3(x, 0, z))
@@ -2668,7 +3753,10 @@ func _add_fire(node: Node3D, d: Dictionary, y_deck: float, y_roof: float, z_fron
 func _spawn_topple(z: float) -> void:
 	var tp: Dictionary = TPAL[style]
 	var side := -1.0 if randf() < 0.5 else 1.0
-	var h := randf_range(11.0, 12.5)
+	# now and then a really big one: it lands with a hole smashed in it at the waterline,
+	# glowing from inside - the secret way down to the merpeople
+	var big := not deep and randf() < 0.4
+	var h := randf_range(14.0, 16.0) if big else randf_range(11.0, 12.5)
 	var w := randf_range(6.0, 7.5)
 	var b := _node(Vector3(side * (WALL_X + 1.0), -0.6, z))
 	var col: Color = tp.BLD[randi() % tp.BLD.size()]
@@ -2680,15 +3768,100 @@ func _spawn_topple(z: float) -> void:
 	d["hh"] = h
 	d["surge"] = null
 	d["sz"] = 0.0
+	d["hole"] = big
+	d["hx"] = side * 4.0
+	d["col"] = col
+	if big:
+		_squid_arm(d, b, h, w)
+
+# the reason the big ones fall: a giant squid's arm, so huge it coils right round the tower.
+# The coils are part of the building and go down with it; the arm itself rises out of the
+# flood behind and is re-laid every frame from there to the coils, dragging it over.
+func _squid_arm(d: Dictionary, b: Node3D, h: float, w: float) -> void:
+	var side: float = d.side
+	var skin := _mat(Color8(168, 66, 92), "noise", 1.0)
+	var pale := _mat(Color8(236, 180, 186), "skin", 1.0)
+	var hz: float = w * 0.5 + 0.35
+	for ry in [h * 0.55, h * 0.7]:
+		var cs := [Vector3(-2.85, ry, -hz), Vector3(2.85, ry, -hz), Vector3(2.85, ry + 0.4, hz), Vector3(-2.85, ry + 0.4, hz)]
+		for i in 4:
+			_along(_taper(0.62, 0.55, (cs[i] - cs[(i + 1) % 4]).length(), 7), cs[i], cs[(i + 1) % 4], skin, b)
+			_mi(_ball(0.66, 8), cs[i], skin, b)
+		for k in 6:
+			_mi(_ball(0.16, 6), Vector3(randf_range(-2.4, 2.4), ry - 0.4, hz + 0.45), pale, b, false)
+	# the tip curls up over the roof
+	var tip := Vector3(-side * 2.2, h * 0.7, 0)
+	var dir := Vector3(0, 1, 0)
+	for i in 7:
+		_mi(_ball(0.5 - i * 0.055, 7), tip, skin, b)
+		tip += dir * 0.6
+		dir = (dir + Vector3(side * 0.35, -0.05, 0)).normalized()
+	# the arm: rising out of the water well behind the building on its own side
+	var holder := _node(Vector3.ZERO)
+	var segs: Array = []
+	for i in 10:
+		var r0: float = lerpf(1.9, 0.75, float(i) / 10.0)
+		var mi := _mi(_taper(r0, r0 * 0.92, 1.0, 8), Vector3.ZERO, skin if i % 2 == 0 else pale, holder)
+		segs.append(mi)
+	d["arm_segs"] = segs
+	d["arm_anchor"] = Vector3(side * 26.0, -2.0, d.z - 6.0)
+	d["arm_attach"] = Vector3(side * 2.9, h * 0.62, 0)
+	_add_thing("scenery", holder, 0, d.z, 0)
+	_squid_arm_update(d)
+
+func _squid_arm_update(d: Dictionary) -> void:
+	var a: Vector3 = d.arm_anchor
+	var bpt: Vector3 = (d.n as Node3D).global_transform * (d.arm_attach as Vector3)
+	var c: Vector3 = (a + bpt) * 0.5 + Vector3(0, 9.0, 0)
+	var segs: Array = d.arm_segs
+	var n := segs.size()
+	for i in n:
+		var t0 := float(i) / n
+		var t1 := float(i + 1) / n
+		var p0: Vector3 = a.lerp(c, t0).lerp(c.lerp(bpt, t0), t0)
+		var p1: Vector3 = a.lerp(c, t1).lerp(c.lerp(bpt, t1), t1)
+		var mi: MeshInstance3D = segs[i]
+		if not is_instance_valid(mi):
+			return
+		var seg_d := p1 - p0
+		mi.look_at_from_position((p0 + p1) * 0.5, p1, Vector3.RIGHT if absf(seg_d.normalized().y) > 0.99 else Vector3.UP)
+		mi.rotate_object_local(Vector3.RIGHT, -PI * 0.5)
+		mi.scale = Vector3(1.0, seg_d.length() * 1.08, 1.0)
+
+# the smashed opening in a big fallen building's face, right at the waterline, lit teal from
+# somewhere far below. Paddle into it.
+func _topple_hole(d: Dictionary) -> void:
+	var hn := _node(Vector3(d.hx, 0, d.z + d.len + 0.08))
+	_box(Vector3(2.8, 1.7, 0.2), Vector3(0, 0.55, 0), _mat(Color8(6, 16, 20)), hn)
+	_box(Vector3(2.2, 1.2, 0.05), Vector3(0, 0.45, 0.06), _mat(Color8(40, 220, 210), "skin", 1.0, 1.6), hn)
+	# broken concrete and bent rebar round the rim
+	var rim := _mat(d.col, "windows", 0.5)
+	for i in 9:
+		var a := TAU * float(i) / 9.0
+		var chunk := _box(Vector3(randf_range(0.5, 0.9), randf_range(0.3, 0.6), 0.4), Vector3(cos(a) * 1.5, 0.55 + sin(a) * 0.95, 0.1), rim, hn)
+		chunk.rotation = Vector3(randf_range(-0.4, 0.4), randf_range(-0.4, 0.4), a + randf_range(-0.3, 0.3))
+	if not lite:
+		var gl := OmniLight3D.new()
+		gl.light_color = Color(0.3, 1.0, 0.95)
+		gl.light_energy = 3.0
+		gl.omni_range = 7.0
+		gl.position = Vector3(0, 0.6, 1.2)
+		hn.add_child(gl)
+	_add_thing("scenery", hn, d.hx, d.z + d.len, 0)
 
 func _update_topple(d: Dictionary, dt: float, pz: float) -> void:
 	var n: Node3D = d.n
 	var side: float = d.side
 	var tp: Dictionary = TPAL[style]
+	if d.has("arm_segs") and d.k < 1.0:
+		_squid_arm_update(d)
 	if d.k < 0.0:
 		# starts going when you're ~40 m away, so you see the whole fall
 		if d.z > pz - 40.0:
 			d.k = 0.0
+			if d.hole:
+				_say("A GIANT SQUID!")
+				cap_t = 2.0
 			a_thumps.append([0.0, 1.0, 0.0])
 			a_hits.append([0.0, 2.0])
 			_burst(n.position + Vector3(-side * 1.0, 2.0, 0), 12, Color8(150, 142, 136))
@@ -2706,6 +3879,12 @@ func _update_topple(d: Dictionary, dt: float, pz: float) -> void:
 			a_hits.append([0.0, 6.0])
 			a_thumps.append([0.0, 1.6, 0.0])
 			Input.vibrate_handheld(300)
+			if d.hole:
+				_squid_arm_update(d)
+				_topple_hole(d)
+				_say("THROUGH THE HOLE, OR AROUND?")
+				cap_t = 2.4
+				return
 			var s := _node(Vector3(side * 2.6, 0, d.z + d.len))
 			_box(Vector3(5.6, 1.4, 1.6), Vector3(0, 0.6, 0), _mat(tp.SEA2, "water", 0.08, 0.25), s)
 			_box(Vector3(5.8, 0.6, 1.0), Vector3(0, 1.4, -0.2), _mat(tp.FOAM, "noise", 0.3, 0.3), s)
@@ -2722,7 +3901,8 @@ func _update_topple(d: Dictionary, dt: float, pz: float) -> void:
 		s2.position.z = d.sz
 		var life: float = clamp(1.0 - (d.sz - d.z) / 30.0, 0.0, 1.0)
 		s2.scale = Vector3(1.0, max(0.05, life), 1.0)
-		if not d.done and abs(d.sz - pz) < 1.2 and px * side > -1.0:
+		# the surge's visible edge stops just short of the centre line
+		if not d.done and abs(d.sz - pz) < 1.2 and px * side > -0.6:
 			d.done = true
 			_hit(1, "The wave from a falling building swamped you. Steer to the open side.")
 			_burst(Vector3(px, 0.6, pz - 1.0), 18, tp.FOAM)
@@ -3280,6 +4460,18 @@ func _reset_run(keep_health: bool) -> void:
 # swap the world between the canyon and the flooded town
 func _set_level(name: String) -> void:
 	level = name
+	# leaving the secret underworld, if we were in it
+	under = false
+	if under_lamp != null:
+		under_lamp.visible = false
+	deep = false
+	deep_pending = false
+	if deep_lamp != null:
+		deep_lamp.visible = false
+	if kraken != null:
+		kraken.visible = false
+	env.fog_sky_affect = 0.35
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	_clear_things()
 	var q := name == "quake"
 	var sky := name == "sky"
@@ -4447,7 +5639,7 @@ func _update_sky_things(dt: float, pz: float) -> void:
 					for w in bd[1]:
 						w[0].rotation.z = w[1] * sin(bd[2]) * 0.6
 					if not d.done and absf(n.global_position.z + bd[0].position.z - pz) < 1.2:
-						if (n.position + bd[0].position).distance_to(me) < 1.8:
+						if (n.position + bd[0].position).distance_to(me) < 1.4:
 							d.done = true
 							_sky_hit("You flew into a flock of birds.")
 				gone = n.position.z > pz + 20.0
@@ -4531,7 +5723,7 @@ func _update_sky_things(dt: float, pz: float) -> void:
 				d.age += dt
 				n.position += d.vel * dt
 				n.rotation += d.spin * dt
-				if not d.done and n.position.distance_to(me) < 2.4:
+				if not d.done and n.position.distance_to(me) < 1.8:
 					d.done = true
 					_sky_hit("Flaming wreckage hit you.")
 					shake = 1.4
@@ -4782,13 +5974,14 @@ func _volcano_erupt(dt: float, lt: float) -> void:
 # a winding trail, away from the mountain. Seen over your shoulder, like the wingsuit glide.
 # The trail runs toward +z from the landing site; t is the distance along it.
 const BIKE_LEN := 1500.0
-const CAR_LEN := 1000.0        # the drive out at the end, after the asteroid
+const CAR_LEN := 1500.0        # the drive out at the end, after the asteroid
 const J_T := BIKE_LEN + CAR_LEN  # where the trail meets the main road: left for home, right for the main road
 const HOME_OFF := -150.0         # your house, along the road to the left
 var c_asked := false
 var loop_n := 0                  # times round the loop this run (turning right): each one is harder
 var diff_base := 0
 var c_turn := 0                  # -1 home (left), +1 the main road (right)
+var c_pick := 0                  # last choice since the question: -1 left, 1 right, 2 down (yield); 0 = nothing pressed, also yield
 var ct_s := 0.0
 var ct_v := 0.0
 var ct_p0 := Vector3.ZERO
@@ -4897,6 +6090,7 @@ var asteroid: Node3D = null
 var ast_from := Vector3.ZERO
 var ast_to := Vector3.ZERO
 const BIKE_HW := 7.5           # how far you can steer off the trail's centre line
+const CAR_HW := 11.0           # the car gets more of the flat road to swing across
 const BIKE_TOP := 25.0         # top speed
 const BIKE_HOP := 7.8
 const BIKE_G := 22.0
@@ -5387,9 +6581,10 @@ func _update_bike(dt: float) -> void:
 	if car_mode and c_done > 0.0:
 		top = 12.0
 	bspeed += (top - bspeed) * minf(1.0, dt * (1.4 if top > bspeed else 3.0))
-	bvx += (dir * (14.0 if car_mode else 10.0) - bvx) * minf(1.0, dt * (6.0 if car_mode else (5.0 if not b_air else 1.5)))
-	bpx = clampf(bpx + bvx * dt, -BIKE_HW, BIKE_HW)
-	if absf(bpx) >= BIKE_HW:
+	bvx += (dir * (19.0 if car_mode else 10.0) - bvx) * minf(1.0, dt * (7.5 if car_mode else (5.0 if not b_air else 1.5)))
+	var hw: float = CAR_HW if car_mode else BIKE_HW
+	bpx = clampf(bpx + bvx * dt, -hw, hw)
+	if absf(bpx) >= hw:
 		bvx = 0.0
 	var t0 := bt
 	bt += bspeed * dt
@@ -5768,6 +6963,7 @@ func _start_carrun(ct: float, off: float, v: float) -> void:
 	car_end = J_T - 28.0
 	c_asked = false
 	c_turn = 0
+	c_pick = 0
 	home_k = 0.0
 	home_t = -1.0
 	cnext = bt + 70.0
@@ -5839,8 +7035,8 @@ func _car_cloud(t: float, force_side: float = 0.0) -> void:
 	var side := -1.0 if randf() < 0.5 else 1.0
 	if force_side != 0.0:
 		side = force_side
-	var cover: float = randf_range(0.38, 0.5) * 2.0 * BIKE_HW
-	var oc: float = side * BIKE_HW - side * cover * 0.5
+	var cover: float = randf_range(0.38, 0.5) * 2.0 * CAR_HW
+	var oc: float = side * CAR_HW - side * cover * 0.5
 	var to := _bike_pos(oc, t, _bike_mesh_h(oc, t))
 	var n := Node3D.new()
 	bike_world.add_child(n)
@@ -7262,8 +8458,8 @@ func _update_doom(dt: float) -> void:
 		hs_fx = Node3D.new()
 		bike_world.add_child(hs_fx)
 		cam.far = maxf(cam.far, 14000.0)
-		_say("YIELD.")
-		cap_t = 1.6
+		_say("TAKING A SHORT REST.")
+		cap_t = 2.2
 	# the car brakes to a stop
 	ct_v = maxf(0.0, ct_v - dt * 14.0)
 	ct_s += ct_v * dt
@@ -8402,19 +9598,23 @@ func _carrun_tail(dt: float) -> void:
 	# the trail runs out at the main road: left for home, right for the main road out
 	if bt > J_T - 170.0 and not c_asked:
 		c_asked = true
-		_say("GO HOME, CONTINUE, OR YIELD?")
-		cap_t = 3.4
+		_say("LEFT: GO HOME  RIGHT: CONTINUE  PRESS DOWN TO TAKE A SHORT REST")
+		cap_t = 4.0
 		a_thumps.append([0.0, 0.6, 0.0])
+		c_pick = 0
+	# once asked, remember the last way you steered; where the car happens to sit on the
+	# road doesn't count, so leaving the controls alone really is "do nothing"
+	if c_asked and c_turn == 0:
+		var args0: PackedStringArray = OS.get_cmdline_user_args()
+		if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A) or "--goleft" in args0:
+			c_pick = -1
+		elif _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D) or "--goright" in args0:
+			c_pick = 1
+		elif _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S):
+			c_pick = 2     # down: do nothing and yield
 	if bt >= car_end and c_turn == 0:
-		var left_held: bool = _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A) or "--goleft" in OS.get_cmdline_user_args()
-		var right_held: bool = _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D) or "--goright" in OS.get_cmdline_user_args()
 		var args: PackedStringArray = OS.get_cmdline_user_args()
-		if right_held or (bpx > 1.5 and not left_held):
-			c_turn = 1
-		elif left_held or bpx < -1.5:
-			c_turn = -1
-		else:
-			c_turn = 2
+		c_turn = c_pick if c_pick != 0 else 2
 		if "--stay" in args:
 			c_turn = 2
 		if c_turn == 2:
@@ -8889,7 +10089,7 @@ func _bike_things(dt: float) -> void:
 				_bike_cloud_update(d, dt)
 				if not d.done and d.roll >= 1.0 and absf(bt - d.t0) < 5.5:
 					var side: float = d.off
-					var front: float = side * BIKE_HW - side * d.cover
+					var front: float = side * CAR_HW - side * d.cover
 					var covered: bool = (bpx > front - 0.5) if side > 0.0 else (bpx < front + 0.5)
 					if covered:
 						d.done = true
@@ -9420,6 +10620,9 @@ const PREVIEW_SKY_D := 1500.0
 
 func _menu_preview() -> void:
 	preview_dirty = false
+	# leaving a bike/car preview: put the bike, cockpit and headlights away first
+	if bike_on:
+		_bike_teardown()
 	_reset_run(false)
 	invuln = 1e9
 	next_z = -1e9
@@ -9438,6 +10641,21 @@ func _menu_preview() -> void:
 		bike_t = 5.0
 		bike_from_land = false
 		blava_t = -1e6
+		if retry_level == "car":
+			# the drive home: in the driver's seat, headlights on, out on the road past the trail
+			car_mode = true
+			bt = BIKE_LEN + 80.0
+			bspeed = 16.0
+			bike.visible = false
+			bbuddy.visible = false
+			blava.visible = false
+			bike_fp.visible = false
+			bike_rider.visible = false
+			cockpit.visible = true
+			for a in hands:
+				a.visible = true
+			_hold_hands(wheel, Vector3(-0.15, 0.1, 0.02), Vector3(0.15, 0.1, 0.02), Vector3(-60, 0, 0))
+			_car_lights(true)
 		_bike_place()
 		bcam_pos = _bike_pos(0.0, bt - 6.0, 3.0)
 	elif level == "sky":
@@ -9457,17 +10675,19 @@ func _update_menu_preview(dt: float) -> void:
 		_menu_preview()
 	var tt := Time.get_ticks_msec() * 0.001
 	if bike_on:
+		var bv: float = 16.0 if car_mode else 12.0
 		bike_t += dt
-		bt += 12.0 * dt
-		bpx = sin(tt * 0.4) * 4.0
+		bt += bv * dt
+		bpx = sin(tt * 0.4) * (2.5 if car_mode else 4.0)
 		bvx = cos(tt * 0.4) * 1.6
 		bpy = _bike_h(bpx, bt)
 		_bike_place()
-		bspeed = 12.0
-		_bike_buddy(dt)
+		bspeed = bv
+		if not car_mode:
+			_bike_buddy(dt)
 		for wh in bike_wheels:
-			wh.rotation.x += 12.0 * dt / 0.36
-		if bt > BIKE_LEN - 100.0:
+			wh.rotation.x += bv * dt / 0.36
+		if bt > (J_T - 60.0 if car_mode else BIKE_LEN - 100.0):
 			preview_dirty = true
 		return
 	if level == "sky":
@@ -9927,7 +11147,7 @@ void fragment() {
 	menu_box.add_child(style_btn)
 	detail_btn = _btn("", 0.5, 0.5, -250, 670, 500, 110)
 	detail_btn.add_theme_font_size_override("font_size", 40)
-	detail_btn.text = "Detail: Light" if lite else "Detail: Full"
+	detail_btn.text = "Detail: Light" if lite else ("Detail: Ultra" if ultra else "Detail: Full")
 	detail_btn.pressed.connect(_toggle_detail)
 	menu_box.add_child(detail_btn)
 	level_btn = _btn("", 0.5, 0.5, -250, 800, 500, 110)
@@ -9966,7 +11186,7 @@ void fragment() {
 	root.add_child(menu_box)
 
 func _update_level_btn() -> void:
-	level_btn.text = {"quake": "Level: Valley collapse", "tsunami": "Level: Tsunami (kayak)", "sky": "Level: Wingsuit skydive", "bike": "Level: Volcano escape (bike)", "car": "Level: The road home (car)"}[retry_level]
+	level_btn.text = {"quake": "Level: Valley collapse", "tsunami": "Level: Tsunami", "sky": "Level: Wingsuit skydive", "bike": "Level: Volcano escape", "car": "Level: The road home"}[retry_level]
 	order_btn.text = "Next level: Surprise me" if surprise else "Next level: In order"
 	if title_label.text == "JUST SURVIVE":
 		sub_label.text = LEVEL_SUBS[retry_level]
@@ -10167,6 +11387,10 @@ func _process(dt: float) -> void:
 		_update_play(dt)
 	elif state == "jump":
 		_update_jump(dt)
+	elif state == "underfall":
+		_update_underfall(dt)
+	elif state == "deepfall":
+		_update_deepfall(dt)
 	elif state == "intro":
 		_update_intro(dt)
 	elif state == "cine":
@@ -10210,7 +11434,7 @@ func _process(dt: float) -> void:
 	for i in hearts.size():
 		hearts[i][0].visible = i < max_hp()
 		hearts[i][1].visible = i < max_hp()
-	hp_box.visible = state in ["play", "jump", "intro", "rescue", "sucked", "chute", "skyintro", "bike", "bikeend", "carrun", "carturn", "doom"]
+	hp_box.visible = state in ["play", "jump", "underfall", "deepfall", "intro", "rescue", "sucked", "chute", "skyintro", "bike", "bikeend", "carrun", "carturn", "doom"]
 	for i in hearts.size():
 		var full := i < health
 		hearts[i][1].modulate = Color(0.94, 0.35, 0.24, 1.0 if full else 0.25)
@@ -10232,6 +11456,12 @@ func _process(dt: float) -> void:
 const SUNRISE := Vector3(-20, 118, 0)
 
 func _update_atmosphere() -> void:
+	if under:
+		_under_atmosphere()
+		return
+	if deep:
+		_deep_atmosphere()
+		return
 	var p: float = clamp(dist / LEVEL_LEN, 0.0, 1.0)
 	var p1: float = clamp((p - 0.12) / 0.12, 0.0, 1.0)
 	var p2: float = clamp((p - 0.62) / 0.12, 0.0, 1.0)
@@ -10249,7 +11479,7 @@ func _update_atmosphere() -> void:
 	sky_mat.ground_horizon_color = fc
 	sky_mat.sky_top_color = (SKY_TOP[0] as Color).lerp(SKY_TOP[1], p2 * 0.8 + p1 * 0.3).lerp(Color8(82, 72, 66), erupt_k * 0.85 if level == "sky" else 0.0).lerp(Color(1, 1, 1), flash * 0.5)
 	sun.light_energy = sun_base() * (1.0 - 0.25 * p1 - 0.25 * p2) + flash * 1.5
-	env.ambient_light_energy = {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style] * (2.0 if level == "quake" else (1.6 if level != "quake" and style == "retro" else 1.0)) + flash * 0.9
+	env.ambient_light_energy = amb_base() * (2.0 if level == "quake" else (1.6 if level != "quake" and style == "retro" else 1.0)) + flash * 0.9
 	if bike_on:
 		_bike_atmosphere()
 
@@ -10303,7 +11533,13 @@ func _bike_atmosphere() -> void:
 		sky_mat.sky_top_color = sky_mat.sky_top_color.lerp(Color8(92, 36, 44), cw).lerp(Color(1, 1, 1), flash * 0.4)
 		sun.light_color = sun.light_color.lerp(Color(1.0, 0.7, 0.45), cw)
 		sun.light_energy = lerpf(sun.light_energy, sun_base() * 0.85 + flash * 1.5, cw)
-		env.ambient_light_energy = lerpf(env.ambient_light_energy, {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style] * 1.1 + 0.6, cw)
+		env.ambient_light_energy = lerpf(env.ambient_light_energy, amb_base() * 1.1 + 0.6, cw)
+
+# sky light filling the shade; ultra's PBR lighting has no wrap-around, so it needs more
+func amb_base() -> float:
+	var a: float = {"cel": 0.45, "ps1": 1.3, "pastel": 0.8, "retro": 0.9}[style]
+	return maxf(a, 0.9) if ultra else a
+
 func fog_base() -> float:
 	if level == "sky":
 		return 0.0006 if style == "pastel" else (0.0004 if style == "retro" else 0.00022)
@@ -10379,8 +11615,21 @@ func _update_play(dt: float) -> void:
 	# wall closing in / recovering
 	chase = min(chase + DIFF_CATCHUP[difficulty] * dt, 24.0)
 	if chase <= 2.0:
-		_end(false, "The valley floor caved in behind you." if level == "quake" else "The wave swallowed you.")
+		_end(false, ("The tunnel caved in behind you." if under else "The valley floor caved in behind you.") if level == "quake" else ("The kraken caught you." if deep else "The wave swallowed you."))
 		return
+
+	# the secret: ride a collapsing slab down into the cave and you fall through to the underworld
+	if level == "quake" and not under:
+		for cd in things:
+			if cd.t == "cave" and cd.k >= 0.0 and _cave_s(cd, -dist, px) >= CAVE_LD and py < -CAVE_D + 1.0:
+				_start_under()
+				return
+	if under:
+		var uz := _under_zone(dist)
+		if uz > under_said:
+			under_said = uz
+			_say(["", "THE CAVERNS", "THE UNDERGROUND LAKE", "DAYLIGHT! MAKE FOR THE CAVE MOUTH!"][uz])
+			cap_t = 2.6
 
 	if level == "quake":
 		# tremors: the big rupture, then regular jolts, faster in the climax
@@ -10421,7 +11670,7 @@ func _update_play(dt: float) -> void:
 	_fill_scenery()
 	# slabs peel off the canyon walls and crash down at their feet
 	slab_t -= dt
-	if level == "quake" and slab_t <= 0.0 and p > 0.1:
+	if level == "quake" and not under and slab_t <= 0.0 and p > 0.1:
 		slab_t = randf_range(1.0, 2.4) / intensity * DIFF_HAZ[difficulty]
 		var sd := -1.0 if randf() < 0.5 else 1.0
 		var sh := randf_range(4.0, 9.0)
@@ -10436,20 +11685,28 @@ func _update_play(dt: float) -> void:
 		_spawn_boulder()
 		boulder_t = randf_range(1.2, 2.8) / intensity * DIFF_HAZ[difficulty]
 	bolt_t -= dt
-	if level == "tsunami" and bolt_t <= 0.0:
+	if level == "tsunami" and not deep and bolt_t <= 0.0:
 		_spawn_strike()
 		bolt_t = randf_range(2.5, 5.0) / (0.6 + intensity * 0.6) * DIFF_HAZ[difficulty]
 
 	mud_t -= dt
-	if mud_t <= 0.0 and (p > 0.18 or level == "tsunami"):
+	if mud_t <= 0.0 and not under and not deep and (p > 0.18 or level == "tsunami"):
 		_spawn_mudslide()
 		mud_t = (randf_range(7.0, 11.0) if level == "tsunami" else randf_range(10.0, 16.0)) / (0.5 + intensity * 0.6) * DIFF_HAZ[difficulty]
 
 	_update_things(dt)
+	if deep_pending:
+		deep_pending = false
+		_start_deep()
+		return
+	if deep:
+		_update_deep_fx(dt)
 
 	if dist >= LEVEL_LEN:
 		if level == "quake":
 			_start_jump()
+		elif deep:
+			_surface_from_deep()
 		else:
 			_start_rescue()
 
@@ -10483,7 +11740,18 @@ func _update_things(dt: float) -> void:
 						b2.scale = Vector3.ONE * (0.7 + sk[1] * 0.45)
 					if d.glow != null:
 						d.glow.light_energy = 1.6 + 0.8 * sin(d.ft * 13.0)
-				if not d.done and abs(d.z - pz) < d.len and abs(d.x - px) < d.hw + 0.4 and py < d.h:
+				# check in the obstacle's own frame so tilted cars/boats/logs don't hit from the
+				# empty corners of a road-aligned box; fallen trunks follow their real slant
+				var lx: float = px - d.x
+				var lz: float = pz - d.z
+				if d.has("ta"):
+					lz = pz - _trunk_at(d, px)[0]
+				else:
+					var ry: float = n.rotation.y
+					var dx0 := lx
+					lx = dx0 * cos(ry) - lz * sin(ry)
+					lz = dx0 * sin(ry) + lz * cos(ry)
+				if not d.done and abs(lz) < d.len and abs(lx) < d.hw + 0.4 and py < d.h:
 					d.done = true
 					var why := "You hit a boulder at full speed."
 					if d.t == "log":
@@ -10492,9 +11760,11 @@ func _update_things(dt: float) -> void:
 						why = "You slammed into a wrecked car."
 					elif d.t == "boat":
 						why = "You rammed a drifting boat."
+					if d.has("why"):
+						why = d.why
 					_hit(1, why)
 					_burst(Vector3(px, 0.6, pz - 1.0), 14, Color8(96, 86, 78))
-					if d.t == "rock":
+					if d.t == "rock" and not d.get("keep", false):
 						n.visible = false
 			"fissure":
 				if abs(d.z - pz) < d.len * 0.5 and abs(d.x - px) < d.hw - 0.15 and py < 0.2:
@@ -10509,6 +11779,10 @@ func _update_things(dt: float) -> void:
 				_update_cave(d, dt, pz)
 			"topple":
 				_update_topple(d, dt, pz)
+				# the secret: paddle into the hole in a big one and you go down to the merpeople
+				if d.get("hole", false) and d.k >= 1.0 and not d.done and abs(d.z - pz) < d.len + 0.6 and absf(px - d.hx) < 1.3:
+					d.done = true
+					deep_pending = true
 				# once down, the building is a wall across its half of the channel
 				if d.k >= 1.0 and not d.done and abs(d.z - pz) < d.len and px * d.side > -1.0:
 					d.done = true
@@ -10589,9 +11863,30 @@ func _update_things(dt: float) -> void:
 				var g: float = min(1.0, d.age / 0.25)
 				n.scale = Vector3(g, 1, g)
 			"beam":
-				if abs(d.z - pz) < 0.9 and duck_t <= 0.0 and py < 1.9 and not d.done:
+				# the trunk slants up across the road: only hit if it's actually at your head
+				# here (ducking always slides under, as before)
+				var tk := _trunk_at(d, px)
+				var head_top := py + 1.85
+				if not d.done and duck_t <= 0.0 and abs(tk[0] - pz) < tk[2] + 0.3 \
+						and head_top > tk[1] - tk[2] and py < tk[1] + tk[2]:
 					d.done = true
 					_hit(1, "The leaning redwood caught your head. Slide under it.")
+			"drip":
+				if not d.done and duck_t <= 0.0 and abs(d.z - pz) < 0.9 and py < 3.0:
+					d.done = true
+					_hit(1, d.get("why", "A low rock shelf caught your head. Duck under them."))
+			"mole":
+				if d.k < 0.0:
+					if d.z > pz - d.go_at:
+						d.k = 0.0
+				else:
+					d.ph += dt
+					n.position.x -= d.side * d.v * dt
+					n.position.y = absf(sin(d.ph * 9.0)) * 0.08
+					n.rotation.z = sin(d.ph * 9.0) * 0.08
+				if not d.done and abs(d.z - pz) < 0.7 and abs(n.position.x - px) < 0.85 and py < 1.6:
+					d.done = true
+					_hit(1, d.get("why", "A mole person grabbed you. Steer around them."))
 			"medkit":
 				n.rotation.y += dt * 2.0
 				n.position.y = 0.8 + sin(run_ph * 0.5) * 0.08
