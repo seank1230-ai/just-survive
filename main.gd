@@ -14297,7 +14297,7 @@ void fragment() {
 # The Android app asks GitHub for the latest test build. Each build is published as a release
 # tagged "build-N" with the APK attached; if N is newer than GAME_BUILD, the menu offers it.
 # (The web version needs none of this: the page always serves the newest build.)
-const GAME_BUILD := 22
+const GAME_BUILD := 23
 const UPDATE_API := "https://api.github.com/repos/seank1230-ai/just-survive-play/releases/latest"
 var update_btn: Button
 var update_url := ""
