@@ -14297,7 +14297,7 @@ void fragment() {
 # The Android app asks GitHub for the latest test build. Each build is published as a release
 # tagged "build-N" with the APK attached; if N is newer than GAME_BUILD, the menu offers it.
 # (The web version needs none of this: the page always serves the newest build.)
-const GAME_BUILD := 23
+const GAME_BUILD := 24
 const UPDATE_API := "https://api.github.com/repos/seank1230-ai/just-survive-play/releases/latest"
 var update_btn: Button
 var update_url := ""
@@ -15002,7 +15002,7 @@ func _update_things(dt: float) -> void:
 						n.visible = false
 			"fissure":
 				if abs(d.z - pz) < d.len * 0.5 and abs(d.x - px) < d.hw - 0.15 and py < 0.2:
-					_hit(2, "The ground opened under you.")
+					_hit(2 if difficulty >= 2 else 1, "The ground opened under you.")   # 2 hearts only on Hard
 					py = 0.0
 					dist += d.len * 0.5 + 1.0
 			"mudslide":
@@ -15066,7 +15066,7 @@ func _update_things(dt: float) -> void:
 					a_thumps.append([0.0, 1.6, 0.0])
 					Input.vibrate_handheld(220)
 					_burst(Vector3(d.x, 0.4, d.z), 16, TPAL[style].FOAM)
-					if abs(px - d.x) < 1.8 and abs(pz - d.z) < 1.8:
+					if Vector2(px - d.x, pz - d.z).length() < 1.7:   # inside the glowing warning ring
 						_hit(1, "Lightning struck the water beside you.")
 					n.queue_free()
 					continue
@@ -15137,7 +15137,7 @@ func _update_things(dt: float) -> void:
 					var k: float = clamp(1.0 - (d.y - 1.0) / 25.0, 0.0, 1.0)
 					d.marker.scale = Vector3(0.4 + 0.8 * k, 1, 0.4 + 0.8 * k)
 				if d.y <= 1.0:
-					if not d.done and abs(d.z - pz) < 1.6 and abs(d.x - px) < 1.7 and py < 2.2:
+					if not d.done and Vector2(d.x - px, d.z - pz).length() < 1.45 and py < 2.2:   # round, inside its shadow
 						d.done = true
 						_hit(1, "Debris came down on you.")
 					shake = 1.0
