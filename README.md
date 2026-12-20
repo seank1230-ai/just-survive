@@ -31,7 +31,11 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
 
 ## Export to phone
 - Android: Project → Install Android Build Template, set up the SDK, Export → Android. Needs a Google Play account ($25) to publish.
-- iOS: needs a Mac with Xcode and an Apple developer account ($99/yr).
+- iOS: needs a Mac with Xcode and an Apple developer account ($99/yr). Install Godot's export templates (Editor → Manage Export Templates), then generate the Xcode project with the "iOS" preset:
+
+      godot --headless --path . --export-debug "iOS" build/ios/JustSurvive.ipa
+
+  Open `build/ios/JustSurvive.xcodeproj`, pick your iPhone and Run. The preset only writes the Xcode project (`build/` isn't committed); set your own team ID in the preset (`application/app_store_team_id`) if you're not on the same Apple team. The iOS Simulator can't run Godot 4.8's renderers, so test on a device.
 
 ## Watch the animations
 The menu's top button plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
