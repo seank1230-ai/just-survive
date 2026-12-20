@@ -675,6 +675,7 @@ func _ready() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	S.show_fps = OS.is_debug_build()     # test builds show the frame rate, as before
 	_load_style()
+	_load_progress()
 	if perf_log:
 		S.show_fps = true
 	_setup_input()
@@ -868,6 +869,16 @@ func _ready() -> void:
 		_open_dev()
 	if "--pausemenu" in args:
 		_pause()
+	if "--onboard" in args:
+		_open_onboard(Callable())
+	elif "--extras" in args:
+		_open_ov(extras_box)
+	elif "--endcard" in args or "--endwin" in args:
+		var win := "--endwin" in args
+		_finish_run("YOU SURVIVED" if win else "YOU DIDN'T MAKE IT", "You made it through every level." if win else "You ran into a fallen redwood. Jump it.",
+			win, {"key": "quake", "prog": 0.37, "area": "Valley collapse", "test": true})
+	elif not onboarded and OS.has_feature("mobile") and ov_stack.is_empty() and state == "menu":
+		_open_onboard(Callable())
 
 func _load_style() -> void:
 	phone = OS.has_feature("web") or OS.has_feature("mobile")
@@ -883,6 +894,8 @@ func _load_style() -> void:
 		surprise = cfg.get_value("look", "surprise", surprise)
 		for k in SET_DEFAULTS:
 			S[k] = cfg.get_value("settings", k, S[k])
+		if typeof(S.look_buttons) == TYPE_BOOL:
+			S.look_buttons = "behind" if S.look_buttons else "off"
 	for a in _args():
 		match a:
 			"--ps1": style = "ps1"
@@ -4687,6 +4700,7 @@ func _finish_cine() -> void:
 		_tour_next()
 		return
 	cine_seen = true
+	_save_progress()
 	px = clamp(px, -LANE_LIMIT, LANE_LIMIT)
 	if px > -2.0:
 		px = -4.2
@@ -9446,7 +9460,7 @@ func _void_scene(dt: float, v: float) -> void:
 	if v > 15.4:
 		_bike_cleanup()
 		retry_level = "quake"
-		_show_menu("TO BE CONTINUED...", "You jumped in after them.\nNow race to save your family.", "PLAY AGAIN")
+		_finish_run("TO BE CONTINUED...", "You jumped in after them.\nNow race to save your family.", true, {"key": "car"})
 		black_rect.color = Color(0, 0, 0, 1)
 
 # you didn't pick a way: the car stops, you get out, and the asteroid that ends the world
@@ -9699,7 +9713,7 @@ func _doom_space(dt: float, s: float) -> void:
 		_doom_cleanup()
 		_bike_cleanup()
 		retry_level = "quake"
-		_show_menu("THE END", "You didn't choose.\nNo one survived.", "PLAY AGAIN")
+		_finish_run("THE END", "You didn't choose.\nNo one survived.", true, {"key": "car"})
 		black_rect.color = Color(0, 0, 0, 1)
 
 func _doom_cleanup() -> void:
@@ -12534,7 +12548,7 @@ func _rainbow_end() -> void:
 	if tour >= 0:
 		_tour_next()
 		return
-	_show_menu("TO BE CONTINUED...", "You found every secret: the alternate ending.", "AGAIN")
+	_finish_run("TO BE CONTINUED...", "You found every secret: the alternate ending.", true, {"key": "car"})
 
 func _rainbow_atmosphere() -> void:
 	if rb_rl:
@@ -14036,6 +14050,7 @@ func _layout_ui() -> void:
 			if s_rect.has_area():
 				safe = s_rect
 	_fit_ui(safe)
+	_fit_title()
 
 # Place ui_root over `safe` (canvas units).
 func _fit_ui(safe: Rect2) -> void:
@@ -14145,7 +14160,7 @@ void fragment() {
 	cap_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	cap_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	cap_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	cap_label.add_theme_font_size_override("font_size", 92)
+	_ts(cap_label, 92)
 	cap_label.add_theme_color_override("font_color", Color8(246, 233, 210))
 	cap_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.6))
 	cap_label.add_theme_constant_override("shadow_offset_y", 4)
@@ -14172,12 +14187,7 @@ void fragment() {
 		h.modulate = Color(0.94, 0.35, 0.24)
 		hp_box.add_child(h)
 		hearts.append([glow, h])
-	pct_label = Label.new()
-	pct_label.position = Vector2(30, 100)
-	pct_label.add_theme_font_size_override("font_size", 40)
-	pct_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.9))
-	pct_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.6))
-	root.add_child(pct_label)
+	_build_progress(root)
 
 	# FPS readout at the top centre (top-right is the SKIP button), for checking phone
 	# performance in test builds
@@ -14186,7 +14196,7 @@ void fragment() {
 		fps_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
 		fps_label.offset_left = -200
 		fps_label.offset_right = 200
-		fps_label.offset_top = 24
+		fps_label.offset_top = 150
 		fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		fps_label.add_theme_font_size_override("font_size", 36)
 		fps_label.add_theme_color_override("font_color", Color(0.6, 1.0, 0.6, 0.9))
@@ -14207,6 +14217,7 @@ void fragment() {
 		b.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.9))
 		b.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
 		b.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 0.9))
+		_hud_style(b)
 		root.add_child(b)
 		move_btns.append(b)
 	bl.button_down.connect(func(): held["l"] = true)
@@ -14219,11 +14230,13 @@ void fragment() {
 	bu.button_down.connect(func(): held["u"] = true)
 	bu.button_up.connect(func(): held["u"] = false)
 
-	# look row
-	look_row = Control.new()
-	# full rect, so the LOOK buttons' centre anchor is the screen centre (not the top-left corner)
-	look_row.set_anchors_preset(Control.PRESET_FULL_RECT)
-	look_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	# look buttons: a small row just above jump, within reach of the same thumb
+	# (placed by _layout_move_btns, which mirrors it for left-handed play)
+	var lrow := HBoxContainer.new()
+	lrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lrow.add_theme_constant_override("separation", 12)
+	lrow.visible = false
+	look_row = lrow
 	root.add_child(look_row)
 	# back to the main menu from anywhere in a run
 	home_btn = _btn("II", 1, 0, -200, 40, 170, 80)
@@ -14244,12 +14257,22 @@ void fragment() {
 		elif tour >= 0:
 			_tour_next())
 	root.add_child(skip_btn)
-	var ll := _btn("< LOOK", 0.5, 0, -480, 170, 300, 120)
-	var lb := _btn("BEHIND", 0.5, 0, -150, 170, 300, 120)
-	var lr := _btn("LOOK >", 0.5, 0, 180, 170, 300, 120)
+	var ll := _btn("", 0, 0, 0, 0, 0, 0)
+	var lb := _btn("BEHIND", 0, 0, 0, 0, 0, 0)
+	var lr := _btn("", 0, 0, 0, 0, 0, 0)
+	ll.icon = _arrow_tex(Vector2(-1, 0))
+	lr.icon = _arrow_tex(Vector2(1, 0))
 	for b in [ll, lb, lr]:
-		b.add_theme_font_size_override("font_size", 36)
+		b.add_theme_font_size_override("font_size", 32)
+		b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		b.expand_icon = b != lb
+		b.custom_minimum_size = Vector2(110 if b != lb else 170, 110)
+		b.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.9))
+		b.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
+		b.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 0.9))
+		_hud_style(b)
 		look_row.add_child(b)
+	look_side = [ll, lr]
 	ll.button_down.connect(func(): look_dir = -1)
 	ll.button_up.connect(func(): look_dir = 0)
 	lb.button_down.connect(func(): look_dir = 2)
@@ -14270,26 +14293,28 @@ void fragment() {
 	dim.color = Color(0.04, 0.027, 0.02, 0.3)
 	menu_box.add_child(dim)
 	title_label = Label.new()
-	title_label.set_anchors_preset(Control.PRESET_FULL_RECT)
-	title_label.offset_top = -300
+	title_label.set_anchors_preset(Control.PRESET_HCENTER_WIDE)
+	title_label.offset_top = -720
+	title_label.offset_bottom = -500
 	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	title_label.add_theme_font_size_override("font_size", 110)
+	title_label.add_theme_font_size_override("font_size", 130)
 	title_label.add_theme_color_override("font_color", Color8(246, 233, 210))
 	title_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
 	title_label.add_theme_constant_override("outline_size", 22)
 	menu_box.add_child(title_label)
 	sub_label = Label.new()
-	sub_label.set_anchors_preset(Control.PRESET_FULL_RECT)
-	sub_label.offset_top = 80
+	sub_label.set_anchors_preset(Control.PRESET_HCENTER_WIDE)
+	sub_label.offset_top = -490
+	sub_label.offset_bottom = -330
 	sub_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	sub_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	sub_label.add_theme_font_size_override("font_size", 48)
+	_ts(sub_label, 48)
 	sub_label.add_theme_color_override("font_color", Color8(240, 222, 196))
 	sub_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
 	sub_label.add_theme_constant_override("outline_size", 14)
 	menu_box.add_child(sub_label)
-	play_btn = _btn("RUN", 0.5, 0.5, -250, 300, 500, 200)
+	play_btn = _btn("RUN", 0.5, 0.5, -260, 130, 520, 190)
 	play_btn.add_theme_font_size_override("font_size", 80)
 	var go := StyleBoxFlat.new()
 	go.bg_color = Color8(232, 120, 46)
@@ -14300,39 +14325,63 @@ void fragment() {
 	play_btn.add_theme_color_override("font_color", Color8(22, 12, 5))
 	play_btn.add_theme_color_override("font_hover_color", Color8(22, 12, 5))
 	play_btn.add_theme_color_override("font_pressed_color", Color8(22, 12, 5))
-	play_btn.pressed.connect(_start)
+	play_btn.pressed.connect(_on_run)
 	menu_box.add_child(play_btn)
 	# level and difficulty pickers: < value >, tap the value to step forward too
-	level_btn = _picker(menu_box, 540, func(d: int): _cycle_level(d))
-	diff_btn = _picker(menu_box, 670, func(d: int):
+	level_btn = _picker(menu_box, 360, func(d: int): _cycle_level(d))
+	# your record on the level picked, just under it
+	level_info = Label.new()
+	level_info.anchor_left = 0.5
+	level_info.anchor_right = 0.5
+	level_info.anchor_top = 0.5
+	level_info.anchor_bottom = 0.5
+	level_info.offset_left = -300
+	level_info.offset_right = 300
+	level_info.offset_top = 478
+	level_info.offset_bottom = 528
+	level_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	level_info.add_theme_color_override("font_color", Color8(250, 190, 120))
+	level_info.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	level_info.add_theme_constant_override("outline_size", 8)
+	level_info.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(level_info, 32)
+	menu_box.add_child(level_info)
+	diff_btn = _picker(menu_box, 548, func(d: int):
 		difficulty = posmod(difficulty + d, DIFF_NAMES.size())
 		_save_settings()
 		_update_level_btn())
-	settings_btn = _btn("Settings", 0.5, 0.5, -250, 810, 500, 110)
-	settings_btn.add_theme_font_size_override("font_size", 40)
+	# settings: a gear in the top-right corner, where players look for it
+	settings_btn = _btn("", 1, 0, -150, 30, 120, 120)
+	settings_btn.icon = _gear_tex()
+	settings_btn.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	settings_btn.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.92))
+	settings_btn.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 1.0))
+	settings_btn.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
+	settings_btn.add_theme_color_override("icon_focus_color", Color(1.0, 0.94, 0.84, 1.0))
 	settings_btn.pressed.connect(func(): _open_settings("game"))
 	menu_box.add_child(settings_btn)
+	# records, the animations, the opening and the controls picker
+	extras_btn = _btn("Extras", 0.5, 0.5, -200, 700, 400, 100)
+	extras_btn.add_theme_font_size_override("font_size", 40)
+	extras_btn.pressed.connect(func(): _open_ov(extras_box))
+	menu_box.add_child(extras_btn)
 	dev_btn = _btn("DEV", 0, 0, 30, 40, 150, 80)
 	dev_btn.add_theme_font_size_override("font_size", 30)
 	dev_btn.pressed.connect(_open_dev)
 	menu_box.add_child(dev_btn)
 	build_label = Label.new()
-	build_label.set_anchors_preset(Control.PRESET_TOP_RIGHT)
-	build_label.offset_left = -260
-	build_label.offset_right = -30
-	build_label.offset_top = 50
-	build_label.offset_bottom = 100
-	build_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	build_label.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	build_label.offset_left = -200
+	build_label.offset_right = 200
+	build_label.offset_top = -90
+	build_label.offset_bottom = -36
+	build_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	build_label.add_theme_font_size_override("font_size", 28)
 	build_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.45))
 	build_label.text = "build %d" % GAME_BUILD
 	build_label.mouse_filter = Control.MOUSE_FILTER_STOP
 	build_label.gui_input.connect(_on_build_tap)
 	menu_box.add_child(build_label)
-	tour_btn = _btn("Watch the animations", 0.5, 0.5, -250, -880, 500, 100)
-	tour_btn.add_theme_font_size_override("font_size", 40)
-	tour_btn.pressed.connect(_start_tour)
-	menu_box.add_child(tour_btn)
 	# shown in the tour button's place when a newer build is out (Android app only)
 	update_btn = _btn("Update available: download", 0.5, 0.5, -280, -880, 560, 100)
 	update_btn.add_theme_font_size_override("font_size", 36)
@@ -14385,8 +14434,7 @@ func _check_update() -> void:
 				update_url = str(a.get("browser_download_url", ""))
 		if update_url != "":
 			update_btn.text = "Update available (build %d): download" % int(tag.substr(6))
-			update_btn.visible = true
-			tour_btn.visible = false)
+			update_btn.visible = true)
 	req.request(UPDATE_API, PackedStringArray(["User-Agent: just-survive-game", "Accept: application/vnd.github+json"]))
 
 var home_btn: Button
@@ -14418,6 +14466,8 @@ func _go_home() -> void:
 
 func _update_level_btn() -> void:
 	level_btn.text = LEVEL_NAMES[retry_level]
+	if level_info != null:
+		level_info.text = _level_info_text(retry_level)
 	diff_btn.text = "Difficulty: " + DIFF_NAMES[difficulty]
 	dev_btn.visible = _dev_ok()
 	if title_label.text == "JUST SURVIVE":
@@ -14431,6 +14481,7 @@ func _show_menu(title: String, sub: String, btn: String) -> void:
 		loop_n = 0
 	title_label.text = title
 	sub_label.text = sub
+	_fit_title()
 	play_btn.text = btn
 	_update_level_btn()
 	menu_box.visible = true
@@ -14441,6 +14492,9 @@ func _show_menu(title: String, sub: String, btn: String) -> void:
 func _start() -> void:
 	start_frame = Engine.get_process_frames()
 	black_rect.color.a = 0.0
+	run_clock = 0.0
+	cur_lvl = ""
+	tip_t = 0.0
 	if S.motion == "tilt" and S.tilt_auto:
 		_calibrate_tilt()
 	found = {}       # a new run: no secrets found yet
@@ -14479,6 +14533,8 @@ func _start() -> void:
 
 func _end(win: bool, why: String) -> void:
 	_buzz(400)
+	# what you were on and how far you got, read before anything is torn down
+	var info := _run_info()
 	if win:
 		var how: String = {"quake": "You leapt off the cliff into the sea below.", "tsunami": "The seaplane carried you out of the flood.", "sky": "You landed at the foot of an erupting volcano."}[level]
 		if retry_level == "bike":
@@ -14492,13 +14548,15 @@ func _end(win: bool, why: String) -> void:
 			how = "You fell through a rip in space-time, and a black hole spat you back out over Earth."
 			space_won = false
 		retry_level = "quake"
-		_show_menu("YOU SURVIVED", how + "\nYou made it through every level.", "AGAIN")
+		_finish_run("YOU SURVIVED", how + "\nYou made it through every level.", true, info)
 	else:
 		retry_level = (("car" if retry_level == "car" else "bike") if bike_on else level)
 		_bike_teardown()
-		_show_menu("YOU DIDN'T MAKE IT", why, "TRY AGAIN")
+		_finish_run("YOU DIDN'T MAKE IT", why, false, info)
 
 func _jump() -> void:
+	if get_tree().paused:
+		return
 	if state == "bike":
 		_bike_hop()
 		return
@@ -14702,12 +14760,10 @@ func _process(dt: float) -> void:
 	elif state == "menu":
 		_update_menu_preview(dt)
 	skip_btn.visible = state in ["cine", "rescue", "skyintro"] or tour >= 0
-	home_btn.visible = not menu_box.visible
+	home_btn.visible = _in_run()
 	# top-right corner, or just under SKIP while that's showing
 	home_btn.offset_top = 160.0 if skip_btn.visible else 40.0
 	home_btn.offset_bottom = home_btn.offset_top + 80.0
-	for b in move_btns:
-		b.visible = not menu_box.visible and _show_buttons()
 	flash *= exp(-dt * 6.0)
 	flash_rect.color = Color(1, 1, 1, min(0.85, flash * 0.8))
 	cap_t -= dt
@@ -14727,19 +14783,13 @@ func _process(dt: float) -> void:
 		var full := i < health
 		hearts[i][1].modulate = Color(0.94, 0.35, 0.24, 1.0 if full else 0.25)
 		hearts[i][0].modulate = Color(1.0, 0.12, 0.05, (0.25 + 0.45 * beat) if full else 0.0)
-	if space and state == "play":
-		pct_label.text = "%d%%" % int(clamp(dist / SPACE_LEN, 0.0, 1.0) * 100.0)
-	elif level == "sky" and state in ["play", "chute"]:
-		pct_label.text = "ALT %d m" % int(max(0.0, sky_alt() if state == "play" else chute_alt))
-	else:
-		pct_label.text = "%d%%" % int(clamp(dist / LEVEL_LEN, 0.0, 1.0) * 100.0) if state == "play" else ""
-	look_row.visible = state == "play" and level != "sky" and S.look_buttons and _show_buttons()
 	_update_audio(dt)
 	vignette_mat.set_shader_parameter("amount", clamp(pow(1.0 - stamina, 2.0) * 0.9, 0.0, 1.0))
 	var low := 0.0
 	if state == "play":
 		low = 0.45 if health == 1 else (0.15 if health == 2 else 0.0)
 	vignette_mat.set_shader_parameter("red", clamp(low * (0.55 + 0.45 * beat) + hurt * 0.7, 0.0, 1.0))
+	_update_hud(dt)
 
 # fog thickens and warms through the phases, and tints red-brown as the collapse closes in
 # earthquake level: sunrise straight down the road, low and golden
@@ -15336,11 +15386,14 @@ const SET_DEFAULTS := {
 	"shake": 1.0,
 	"flashes": 1.0,
 	"show_fps": false,
+	"text_size": 1.0,           # 1.0, 1.15 or 1.3
 	"auto_pause": true,
+	"resume_countdown": true,   # 3-2-1 before a run carries on after a pause
 	"buttons": "auto",          # on-screen buttons: auto (touch screens), show, hide
 	"button_opacity": 1.0,
+	"fade_idle": true,          # the buttons fade back while you're not touching them
 	"left_handed": false,       # steer on the right, jump/duck on the left
-	"look_buttons": true,
+	"look_buttons": "behind",   # off, behind (one button above jump), all (adds look left/right)
 	"swipe": true,
 	"swipe_dist": 55.0,         # px a finger must travel before a swipe counts
 	"motion": "off",            # off, tilt (steer by tilting), look (gyro look around)
@@ -15401,6 +15454,7 @@ func _apply_settings() -> void:
 	Engine.set_meta("dev_unlocked", bool(S.dev_unlocked))
 	if fps_label:
 		fps_label.visible = bool(S.show_fps)
+	_apply_text_size()
 	_layout_move_btns()
 	var a := float(S.button_opacity)
 	for b in move_btns:
@@ -15436,6 +15490,18 @@ func _layout_move_btns() -> void:
 		b.anchor_right = ax
 		b.offset_left = x
 		b.offset_right = x + sp[2]
+	if look_row != null:
+		var jb: Button = move_btns[2]
+		look_row.anchor_left = jb.anchor_left
+		look_row.anchor_right = jb.anchor_left
+		look_row.anchor_top = 1.0
+		look_row.anchor_bottom = 1.0
+		look_row.offset_left = jb.offset_left
+		look_row.offset_right = jb.offset_right
+		look_row.offset_top = jb.offset_top - 136.0
+		look_row.offset_bottom = jb.offset_top - 20.0
+		# hug the outer edge, nearest the thumb's resting place
+		(look_row as HBoxContainer).alignment = BoxContainer.ALIGNMENT_BEGIN if lh else BoxContainer.ALIGNMENT_END
 
 # ---------------------------------------------------------------- input map (keyboard + gamepad)
 func _setup_input() -> void:
@@ -15530,7 +15596,7 @@ func _unhandled_input(e: InputEvent) -> void:
 		var done := true
 		if ov_stack.size() > 0:
 			_back_ov()
-		elif pause_k and _can_pause():
+		elif pause_k and _can_pause_now():
 			_pause()
 		else:
 			done = false
@@ -15539,7 +15605,7 @@ func _unhandled_input(e: InputEvent) -> void:
 
 func _notification(what: int) -> void:
 	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_WM_WINDOW_FOCUS_OUT]:
-		if S.auto_pause and menu_box != null and _can_pause():
+		if S.auto_pause and menu_box != null and _can_pause_now():
 			_pause()
 
 # ---------------------------------------------------------------- tilt steering
@@ -15590,6 +15656,13 @@ func _can_pause() -> bool:
 	return menu_box != null and not menu_box.visible and state != "menu" and not get_tree().paused
 
 func _pause() -> void:
+	# pausing again during the 3-2-1 goes straight back to the pause screen
+	if resume_t > 0.0 and get_tree().paused:
+		resume_t = -1.0
+		count_label.visible = false
+		_open_ov(pause_box)
+		_pause_refresh()
+		return
 	if not _can_pause():
 		return
 	get_tree().paused = true
@@ -15598,13 +15671,16 @@ func _pause() -> void:
 	swipes.clear()
 	_swipe_refresh()
 	look_dir = 0
-	pause_sub.text = LEVEL_NAMES.get(level if not bike_on else ("car" if car_mode else "bike"), "").trim_prefix("Level: ")
+	_pause_refresh()
 	pause_restart.visible = tour < 0
 	pause_dev.visible = _dev_ok()
 	_open_ov(pause_box)
 
 func _unpause() -> void:
 	get_tree().paused = false
+	resume_t = -1.0
+	if count_label != null:
+		count_label.visible = false
 	# you've probably re-gripped the phone (or unfolded it): tilt starts from how you hold it now
 	if S.motion == "tilt" and S.tilt_auto:
 		_calibrate_tilt()
@@ -15643,6 +15719,7 @@ func _open_ov(box: Control) -> void:
 	ov_stack.erase(box)
 	ov_stack.append(box)
 	box.visible = true
+	_reset_confirms()
 	_refresh_rows()
 	_focus_first(box)
 
@@ -15652,8 +15729,13 @@ func _back_ov() -> void:
 	var top: Control = ov_stack.pop_back()
 	top.visible = false
 	if top == pause_box:
-		_unpause()
+		_resume()
 		return
+	if top == end_box:
+		menu_box.visible = true
+	if top == ob_box and not onboarded:
+		onboarded = true
+		_save_progress()
 	if ov_stack.size() > 0:
 		var under: Control = ov_stack.back()
 		under.visible = true
@@ -15745,6 +15827,7 @@ func _ov_panel(title: String, top: float) -> Array:
 	t.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
 	t.add_theme_constant_override("outline_size", 18)
 	box.add_child(t)
+	_fit_label(t, 84, 1000.0)
 	var sc := ScrollContainer.new()
 	sc.set_anchors_preset(Control.PRESET_FULL_RECT)
 	sc.offset_left = 50
@@ -15784,7 +15867,7 @@ func _header(parent: Control, text: String, show_fn: Callable = Callable()) -> v
 	l.text = text.to_upper()
 	l.custom_minimum_size.y = 84
 	l.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	l.add_theme_font_size_override("font_size", 32)
+	_ts(l, 32)
 	l.add_theme_color_override("font_color", Color8(240, 150, 80))
 	parent.add_child(l)
 	if show_fn.is_valid():
@@ -15794,7 +15877,7 @@ func _note(parent: Control, text: String, show_fn: Callable = Callable(), value_
 	var l := Label.new()
 	l.text = text
 	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	l.add_theme_font_size_override("font_size", 32)
+	_ts(l, 32)
 	l.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.62))
 	parent.add_child(l)
 	set_rows.append([l, l, value_fn, show_fn, value_fn.is_valid()])
@@ -15813,7 +15896,7 @@ func _row(parent: Control, label: String, value_fn: Callable, step_fn: Callable,
 	lab.text = label
 	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	lab.add_theme_font_size_override("font_size", 38)
+	_ts(lab, 38)
 	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
 	hb.add_child(lab)
 	var step := func(d: int):
@@ -15844,7 +15927,7 @@ func _row(parent: Control, label: String, value_fn: Callable, step_fn: Callable,
 	val.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	val.clip_text = true
 	val.mouse_filter = Control.MOUSE_FILTER_PASS
-	val.add_theme_font_size_override("font_size", 38)
+	_ts(val, 38)
 	for k in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
 		val.add_theme_color_override(k, Color8(250, 190, 120))
 	var clear := StyleBoxEmpty.new()
@@ -15884,13 +15967,14 @@ func _row_action(parent: Control, label: String, btn_text: String, fn: Callable,
 	lab.text = label
 	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	lab.add_theme_font_size_override("font_size", 38)
+	_ts(lab, 38)
 	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
 	hb.add_child(lab)
 	var b := _obtn(btn_text, 330, 96)
 	b.add_theme_font_size_override("font_size", 36)
 	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	b.pressed.connect(fn)
+	if fn.is_valid():
+		b.pressed.connect(fn)
 	hb.add_child(b)
 	parent.add_child(row)
 	set_rows.append([row, null, Callable(), show_fn, false])
@@ -15910,6 +15994,8 @@ func _refresh_rows() -> void:
 			r[0].visible = r[3].call()
 		if r[1] != null and r[2].is_valid() and not r[4]:
 			r[1].text = str(r[2].call())
+	for f in set_sync:
+		f.call()
 
 # ---------------------------------------------------------------- build the overlays
 func _build_overlays() -> void:
@@ -15934,11 +16020,25 @@ func _build_overlays() -> void:
 	focus_sb.expand_margin_bottom = 4
 	_layout_ui()
 	# the main menu can be driven with a keyboard or gamepad too
-	for b in [play_btn, level_btn, diff_btn, settings_btn, tour_btn, update_btn, dev_btn]:
+	for b in [play_btn, level_btn, diff_btn, settings_btn, extras_btn, update_btn, dev_btn]:
 		_focusable(b)
 	_build_pause()
 	_build_settings()
 	_build_dev()
+	_build_end()
+	_build_extras()
+	_build_onboard()
+	count_label = Label.new()
+	count_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	count_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	count_label.add_theme_font_size_override("font_size", 280)
+	count_label.add_theme_color_override("font_color", Color8(246, 233, 210))
+	count_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	count_label.add_theme_constant_override("outline_size", 32)
+	count_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	count_label.visible = false
+	ov_root.add_child(count_label)
 	ov_hint = Label.new()
 	ov_hint.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
 	ov_hint.offset_top = -330
@@ -15960,41 +16060,59 @@ func _build_overlays() -> void:
 	ov_root.add_child(dev_input_label)
 
 func _build_pause() -> void:
-	var p := _ov_panel("PAUSED", 380)
-	pause_box = p[0]
-	var vb: VBoxContainer = p[1]
-	vb.add_theme_constant_override("separation", 28)
-	vb.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	vb.alignment = BoxContainer.ALIGNMENT_CENTER
-	var sc: ScrollContainer = vb.get_parent()
-	sc.offset_left = 140
-	sc.offset_right = -140
-	sc.offset_bottom = -120
-	pause_sub = Label.new()
-	pause_sub.set_anchors_preset(Control.PRESET_TOP_WIDE)
-	pause_sub.offset_top = 200
-	pause_sub.offset_bottom = 270
-	pause_sub.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	pause_sub.add_theme_font_size_override("font_size", 44)
-	pause_sub.add_theme_color_override("font_color", Color8(240, 222, 196))
-	pause_box.add_child(pause_sub)
-	var resume := _obtn("RESUME", 0, 160, true)
+	pause_box = Control.new()
+	pause_box.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_box.visible = false
+	ov_root.add_child(pause_box)
+	_dim(pause_box, 0.55)
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_box.add_child(cc)
+	var card := _card()
+	cc.add_child(card)
+	var vb := VBoxContainer.new()
+	vb.custom_minimum_size.x = 700
+	vb.add_theme_constant_override("separation", 24)
+	card.add_child(vb)
+	vb.add_child(_big_title("PAUSED", 84))
+	pause_sub = _text("", 40, Color8(240, 222, 196), false)
+	vb.add_child(pause_sub)
+	# where you stand: hearts, how far along, your best
+	var st := HBoxContainer.new()
+	st.alignment = BoxContainer.ALIGNMENT_CENTER
+	st.add_theme_constant_override("separation", 8)
+	vb.add_child(st)
+	var heart := _heart_tex()
+	for i in MAX_HEALTH:
+		var h := TextureRect.new()
+		h.texture = heart
+		h.custom_minimum_size = Vector2(46, 46)
+		h.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		h.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		st.add_child(h)
+		pause_hearts.append(h)
+	pause_stat = _text("", 36, Color8(250, 190, 120), false)
+	st.add_child(pause_stat)
+	var gap := Control.new()
+	gap.custom_minimum_size.y = 6
+	vb.add_child(gap)
+	var resume := _obtn("RESUME", 0, 150, true)
 	resume.add_theme_font_size_override("font_size", 64)
-	resume.pressed.connect(_unpause)
+	resume.pressed.connect(_resume)
 	vb.add_child(resume)
 	pause_restart = _obtn("Restart level")
-	pause_restart.pressed.connect(func():
+	_confirm(pause_restart, "Restart level", "Tap again to restart", func():
 		_go_home()
 		_start())
 	vb.add_child(pause_restart)
-	var st := _obtn("Settings")
-	st.pressed.connect(func(): _open_settings("controls"))
-	vb.add_child(st)
+	var stb := _obtn("Settings")
+	stb.pressed.connect(func(): _open_settings("controls"))
+	vb.add_child(stb)
 	pause_dev = _obtn("Developer")
 	pause_dev.pressed.connect(_open_dev)
 	vb.add_child(pause_dev)
 	var quit := _obtn("Quit to menu")
-	quit.pressed.connect(_go_home)
+	_confirm(quit, "Quit to menu", "Tap again to quit", _go_home)
 	vb.add_child(quit)
 
 func _open_settings(tab: String) -> void:
@@ -16036,39 +16154,49 @@ func _build_settings() -> void:
 		vb.add_theme_constant_override("separation", 14)
 		body.add_child(vb)
 		set_tabs[t[0]] = [b, vb]
-	var touch := func(): return touch_ui or OS.has_feature("mobile")
+	var mobile := func(): return OS.has_feature("mobile")
 	var g: VBoxContainer = set_tabs.game[1]
 	_header(g, "Gameplay")
 	_row(g, "Difficulty", func(): return DIFF_NAMES[diff_base if loop_n > 0 else difficulty], func(d: int):
 		difficulty = posmod((diff_base if loop_n > 0 else difficulty) + d, DIFF_NAMES.size())
 		diff_base = difficulty
 		_update_level_btn())
-	_row(g, "Next level", func(): return "Surprise me" if surprise else "In order", func(_d: int): surprise = not surprise)
-	_row_bool(g, "Pause when the app is in the background", "auto_pause")
+	_row_seg(g, "Next level", ["In order", "Surprise me"], func(): return 1 if surprise else 0, func(i: int): surprise = i == 1)
+	_row_switch(g, "Pause when the app is in the background", "auto_pause")
+	_row_switch(g, "3-2-1 countdown when you resume", "resume_countdown")
 	_header(g, "Sound & vibration")
-	_row_range(g, "Volume", "volume", 0.0, 1.0, 0.1, _pct)
-	_row_bool(g, "Vibration", "haptics")
-	_row_range(g, "Vibration strength", "haptic_strength", 0.25, 1.0, 0.25, _pct, func(): return S.haptics)
+	_row_slider(g, "Volume", "volume", 0.0, 1.0, 0.05, _pct)
+	_row_switch(g, "Vibration", "haptics")
+	_row_slider(g, "Vibration strength", "haptic_strength", 0.25, 1.0, 0.05, _pct, func(): return S.haptics)
+	_header(g, "Reset")
+	var rb := _row_action(g, "Put every setting back to how it started", "Reset", Callable())
+	_confirm(rb, "Reset", "Sure?", func():
+		var keep := {"dev_unlocked": S.dev_unlocked, "tilt_zero": S.tilt_zero}
+		S = SET_DEFAULTS.duplicate()
+		S.merge(keep, true)
+		_settings_changed()
+		_hint("Settings reset"))
 
 	var c: VBoxContainer = set_tabs.controls[1]
 	_header(c, "On-screen buttons")
-	_row_choice(c, "Buttons", "buttons", ["auto", "show", "hide"], ["Auto", "Show", "Hide"])
-	_row_choice(c, "Layout", "left_handed", [false, true], ["Right-handed", "Left-handed"])
-	_row_range(c, "Button opacity", "button_opacity", 0.25, 1.0, 0.25, _pct)
-	_row_bool(c, "Look left / right / behind buttons", "look_buttons")
+	_row_seg_key(c, "Buttons", "buttons", ["auto", "show", "hide"], ["Auto", "Show", "Hide"])
+	_note(c, "Auto shows them on touch screens and hides them once you play with a keyboard or gamepad.", func(): return S.buttons == "auto")
+	_row_seg_key(c, "Jump and duck on the", "left_handed", [false, true], ["Right", "Left"])
+	_row_slider(c, "Button opacity", "button_opacity", 0.25, 1.0, 0.05, _pct)
+	_row_switch(c, "Fade the buttons back while you're not touching them", "fade_idle")
+	_row_seg_key(c, "Look buttons", "look_buttons", ["off", "behind", "all"], ["Off", "Behind", "All"])
+	_note(c, "Behind sits just above jump. All adds look left and right beside it.", func(): return S.look_buttons != "off")
 	_header(c, "Swipe")
-	_row_bool(c, "Swipe controls", "swipe")
-	_row_choice(c, "Swipe sensitivity", "swipe_dist", [90.0, 55.0, 32.0], ["Low", "Medium", "High"], func(): return S.swipe)
+	_row_switch(c, "Swipe controls", "swipe")
+	_row_seg_key(c, "Swipe sensitivity", "swipe_dist", [90.0, 55.0, 32.0], ["Low", "Medium", "High"], func(): return S.swipe)
 	_note(c, "Swipe anywhere off the buttons: left/right to steer, up to jump, down to duck. Keep your finger down to hold it.", func(): return S.swipe)
 	_header(c, "Motion")
-	_row(c, "Motion controls", func(): return {"off": "Off", "tilt": "Tilt to steer", "look": "Look around"}[S.motion],
-		func(d: int):
-			var m := ["off", "tilt", "look"]
-			S.motion = m[posmod(m.find(S.motion) + d, 3)]
-			if S.motion != "off":
-				_ask_motion_permission()
-			if S.motion == "tilt":
-				_calibrate_tilt())
+	_row_seg(c, "Motion controls", ["Off", "Tilt", "Look"], func(): return maxi(0, ["off", "tilt", "look"].find(S.motion)), func(i: int):
+		S.motion = ["off", "tilt", "look"][i]
+		if S.motion != "off":
+			_ask_motion_permission()
+		if S.motion == "tilt":
+			_calibrate_tilt())
 	_note(c, "Tilt the phone left and right to steer. Buttons and swipes still work and win over the tilt.", func(): return S.motion == "tilt")
 	_note(c, "Turn the phone to look around; it drifts back to the road on its own.", func(): return S.motion == "look")
 	_note(c, "", func(): return S.motion != "off", func():
@@ -16077,17 +16205,19 @@ func _build_settings() -> void:
 		if S.motion == "tilt":
 			return "Tilt now %+.0f°   steering %+.2f" % [tilt_raw - float(S.tilt_zero), tilt_v]
 		return "Motion sensor OK")
-	_row_range(c, "Tilt sensitivity", "tilt_sens", 0.5, 2.0, 0.25, func(v: float): return "%.2fx" % v, func(): return S.motion == "tilt")
-	_row_range(c, "Tilt dead zone", "tilt_dead", 0.0, 10.0, 1.0, func(v: float): return "%d°" % int(v), func(): return S.motion == "tilt")
-	_row_bool(c, "Invert tilt", "tilt_invert", func(): return S.motion == "tilt")
-	_row_bool(c, "Recentre at the start of each run", "tilt_auto", func(): return S.motion == "tilt")
+	_row_slider(c, "Tilt sensitivity", "tilt_sens", 0.5, 2.0, 0.05, func(v: float): return "%.2fx" % v, func(): return S.motion == "tilt")
+	_row_slider(c, "Tilt dead zone", "tilt_dead", 0.0, 10.0, 1.0, func(v: float): return "%d°" % int(v), func(): return S.motion == "tilt")
+	_row_switch(c, "Invert tilt", "tilt_invert", func(): return S.motion == "tilt")
+	_row_switch(c, "Recentre at the start of each run", "tilt_auto", func(): return S.motion == "tilt")
 	_row_action(c, "Hold the phone how you play, then", "Set centre", func():
 		_calibrate_tilt()
 		_settings_changed()
 		_hint("Tilt centred" if tilt_ok else "No motion sensor found"), func(): return S.motion == "tilt")
-	_row_range(c, "Look sensitivity", "gyro_sens", 0.5, 2.0, 0.25, func(v: float): return "%.2fx" % v, func(): return S.motion == "look")
+	_row_slider(c, "Look sensitivity", "gyro_sens", 0.5, 2.0, 0.05, func(v: float): return "%.2fx" % v, func(): return S.motion == "look")
 	_header(c, "Keyboard & gamepad")
 	_note(c, "Steer: arrows, A/D or left stick\nJump: up, W, Space or (A)\nDuck: down, S, Ctrl or (B)\nLook: Q / E / X or LB / RB / (Y)\nPause: Esc, P or Start")
+	_header(c, "Help")
+	_row_action(c, "Pick buttons, swipe or tilt again", "Choose", func(): _open_onboard(Callable()))
 
 	var dsp: VBoxContainer = set_tabs.display[1]
 	_header(dsp, "Graphics")
@@ -16097,34 +16227,28 @@ func _build_settings() -> void:
 			return
 		Engine.set_meta("reopen_settings", "display")
 		_save_and_reload("style", STYLE_ORDER[posmod(STYLE_ORDER.find(style) + d, STYLE_ORDER.size())]))
-	_row(dsp, "Detail", func(): return "Light" if lite else ("Ultra" if ultra else "Full"), func(d: int):
+	_row_seg(dsp, "Detail", ["Light", "Full", "Ultra"], func(): return 0 if lite else (2 if ultra else 1), func(i: int):
+		if i == (0 if lite else (2 if ultra else 1)):
+			return
 		if not menu_box.visible:
 			_hint("Change the detail from the main menu")
 			return
-		var i := (0 if lite else (2 if ultra else 1)) + d
-		i = posmod(i, 3)
 		lite = i == 0
 		ultra = i == 2
 		Engine.set_meta("reopen_settings", "display")
 		_save_and_reload("lite", lite))
 	_note(dsp, "Changing the look or detail reloads the game.", func(): return menu_box.visible)
-	_header(dsp, "Screen", func(): return OS.has_feature("mobile"))
-	_row_choice(dsp, "Screen rotation", "rotation", ["auto", "portrait", "landscape"], ["Auto", "Portrait", "Landscape"], func(): return OS.has_feature("mobile"))
+	_header(dsp, "Text")
+	_row_seg_key(dsp, "Text size", "text_size", [1.0, 1.15, 1.3], ["Default", "Large", "Larger"])
+	_header(dsp, "Screen", mobile)
+	_row_seg_key(dsp, "Screen rotation", "rotation", ["auto", "portrait", "landscape"], ["Auto", "Portrait", "Landscape"], mobile)
 	_note(dsp, "Auto turns with the phone (and fills the big screen when a foldable is open), then stays put while you play.", func(): return OS.has_feature("mobile") and S.rotation == "auto")
 	_header(dsp, "Comfort")
-	_row_range(dsp, "Screen shake", "shake", 0.0, 1.0, 0.25, _pct)
-	_row_range(dsp, "Flashes", "flashes", 0.25, 1.0, 0.25, _pct)
-	_row_bool(dsp, "Show frame rate", "show_fps")
+	_row_slider(dsp, "Screen shake", "shake", 0.0, 1.0, 0.05, _pct)
+	_row_slider(dsp, "Flashes", "flashes", 0.25, 1.0, 0.05, _pct)
+	_row_switch(dsp, "Show frame rate", "show_fps")
 
 	var foot := _ov_footer(settings_box)
-	var reset := _obtn("Reset", 330)
-	reset.pressed.connect(func():
-		var keep := {"dev_unlocked": S.dev_unlocked, "tilt_zero": S.tilt_zero}
-		S = SET_DEFAULTS.duplicate()
-		S.merge(keep, true)
-		_settings_changed()
-		_hint("Settings reset"))
-	foot.add_child(reset)
 	var done := _obtn("Done", 500, 120, true)
 	done.pressed.connect(_back_ov)
 	foot.add_child(done)
@@ -16186,7 +16310,7 @@ func _build_dev() -> void:
 		var sp := [0.25, 0.5, 1.0, 2.0, 4.0]
 		var i := sp.find(Engine.time_scale)
 		Engine.time_scale = sp[clampi((2 if i < 0 else i) + d, 0, sp.size() - 1)])
-	var in_run := func(): return not menu_box.visible
+	var in_run := func(): return _in_run()
 	_header(vb, "This run", in_run)
 	var b1 := _row_action(vb, "Hearts", "Refill", func():
 		health = max_hp()
@@ -16221,7 +16345,16 @@ func _build_dev() -> void:
 		S.merge(keep, true)
 		_settings_changed()
 		_hint("Settings reset"))
-	_row_action(vb, "Erase everything saved (look, difficulty, settings)", "Erase", func():
+	_row_action(vb, "Records, tips, the opening and the first-launch controls picker", "Clear", func():
+		rec_best = {}
+		rec_cleared = {}
+		tips_seen = []
+		onboarded = false
+		cine_seen = false
+		_save_progress()
+		_update_level_btn()
+		_hint("Progress cleared"))
+	_row_action(vb, "Erase everything saved (look, difficulty, settings, records)", "Erase", func():
 		var now := Time.get_ticks_msec() * 0.001
 		if now - dev_confirm_t > 3.0:
 			dev_confirm_t = now
@@ -16274,6 +16407,7 @@ func _update_overlays(dt: float) -> void:
 		return
 	ov_hint_t -= dt / maxf(Engine.time_scale, 0.01)
 	ov_hint.modulate.a = clampf(ov_hint_t / 0.4, 0.0, 1.0)
+	_update_countdown(dt)
 	if ov_stack.size() > 0:
 		for r in set_rows:
 			if r[4] and r[0].is_visible_in_tree():
@@ -16345,7 +16479,7 @@ func _screen_changed(vs: Vector2) -> void:
 	# the phone was folded, unfolded or turned: the safe area can settle a moment after the size,
 	# so fit the UI again shortly, and give the player a breather if a run is on
 	get_tree().create_timer(0.25).timeout.connect(_layout_ui)
-	if OS.has_feature("mobile") and S.auto_pause and _can_pause():
+	if OS.has_feature("mobile") and S.auto_pause and _can_pause_now():
 		_pause()
 
 func _update_orientation() -> void:
@@ -16358,8 +16492,907 @@ func _update_orientation() -> void:
 		"landscape":
 			o = DisplayServer.SCREEN_SENSOR_LANDSCAPE
 		_:
-			if menu_box != null and not menu_box.visible and not get_tree().paused:
+			if _in_run() and not get_tree().paused:
 				o = DisplayServer.SCREEN_SENSOR_LANDSCAPE if screen_shape == "landscape" else DisplayServer.SCREEN_PORTRAIT
 	if o != orient_set:
 		orient_set = o
 		DisplayServer.screen_set_orientation(o)
+
+# ================================================================ run flow: progress, end card, onboarding
+# Records (best % and cleared levels), whether you've seen the opening and the first-launch
+# controls picker, and which one-time tips you've had, live in [progress] in the same file.
+var rec_best := {}              # level key -> best % reached
+var rec_cleared := {}           # level key -> true once finished
+var onboarded := false          # the "how will you play?" screen has been seen
+var tips_seen: Array = []       # one-time tips already shown: steer, jump, duck
+var cur_lvl := ""               # the level being played (follows retry_level through a run)
+var run_clock := 0.0             # seconds in this run, for the end card
+var hud_a := 0.0                # movement buttons, faded in/out with whether you're in control
+var hud_idle := 0.0             # seconds since you last touched an on-screen button
+var look_side: Array = []       # the look left/right buttons (shown with look_buttons = all)
+var prog_box: Control
+var prog_fill: Panel
+var prog_best: ColorRect
+var tip_box: Control
+var tip_label: Label
+var tip_t := 0.0
+var level_info: Label
+var extras_btn: Button
+var extras_box: Control
+var end_box: Control
+var end_title: Label
+var end_why: Label
+var end_area: Label
+var end_bar: Control
+var end_fill: Panel
+var end_tick: ColorRect
+var end_stats: Label
+var end_badge: Label
+var end_again: Button
+var ob_box: Control
+var ob_cards := {}
+var ob_pick := "buttons"
+var ob_then := Callable()
+var pause_hearts: Array = []
+var pause_stat: Label
+var count_label: Label
+var resume_t := -1.0
+const RESUME_STEP := 0.6        # seconds per number of the 3-2-1
+var set_sync: Array = []        # Callables that make a settings control match S
+var confirm_btns: Array = []    # [button, label]: two-tap buttons, reset whenever a screen opens
+var ts_nodes: Array = []        # [Control, base font size]: text that follows the text size setting
+var sw_tex := {}
+var knob_tex := {}
+
+func _load_progress() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SETTINGS_FILE) != OK:
+		return
+	cine_seen = bool(cfg.get_value("progress", "cine_seen", false))
+	onboarded = bool(cfg.get_value("progress", "onboarded", false))
+	var b = cfg.get_value("progress", "best", {})
+	rec_best = b if typeof(b) == TYPE_DICTIONARY else {}
+	var c = cfg.get_value("progress", "cleared", {})
+	rec_cleared = c if typeof(c) == TYPE_DICTIONARY else {}
+	var t = cfg.get_value("progress", "tips", [])
+	tips_seen = t if typeof(t) == TYPE_ARRAY else []
+
+func _save_progress() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(SETTINGS_FILE)
+	cfg.set_value("progress", "cine_seen", cine_seen)
+	cfg.set_value("progress", "onboarded", onboarded)
+	cfg.set_value("progress", "best", rec_best)
+	cfg.set_value("progress", "cleared", rec_cleared)
+	cfg.set_value("progress", "tips", tips_seen)
+	cfg.save(SETTINGS_FILE)
+
+# records count only for real runs: not the tour, dev warps or god mode
+func _records_on() -> bool:
+	return tour < 0 and not Engine.has_meta("dev_flags") and not test_god
+
+func _level_cleared(k: String) -> void:
+	if not _records_on() or not LEVEL_ORDER.has(k):
+		return
+	rec_cleared[k] = true
+	rec_best[k] = 100
+	_save_progress()
+
+func _level_title(k: String) -> String:
+	return str(LEVEL_NAMES.get(k, "")).trim_prefix("Level: ")
+
+func _record_text(k: String) -> String:
+	if rec_cleared.get(k, false):
+		return "Cleared"
+	var b := int(rec_best.get(k, 0))
+	return ("Best %d%%" % b) if b > 0 else "No record yet"
+
+func _level_info_text(k: String) -> String:
+	if rec_cleared.get(k, false):
+		return "Cleared"
+	var b := int(rec_best.get(k, 0))
+	return ("Your best: %d%%" % b) if b > 0 else ""
+
+func _in_run() -> bool:
+	return menu_box != null and not menu_box.visible and state != "menu"
+
+# you're actually steering: not a cutscene, the tour, a menu or a scripted moment
+func _interactive() -> bool:
+	return tour < 0 and _in_run() and state in ["play", "bike", "carrun"]
+
+func _secret() -> bool:
+	return space or under or deep
+
+func _area_name() -> String:
+	if space:
+		return "Deep space"
+	if under:
+		return "The underworld"
+	if deep:
+		return "The deep"
+	return _level_title(cur_lvl if cur_lvl != "" else retry_level)
+
+# 0..1 along whatever you're on right now
+func _run_progress() -> float:
+	if bike_on:
+		if car_mode:
+			return clampf((bt - BIKE_LEN) / CAR_LEN, 0.0, 1.0)
+		return clampf(bt / BIKE_LEN, 0.0, 1.0)
+	if space:
+		return clampf(dist / SPACE_LEN, 0.0, 1.0)
+	if level == "sky":
+		var alt: float = sky_alt() if state == "play" else chute_alt
+		if state == "skyintro":
+			alt = SKY_ALT0
+		return clampf(1.0 - alt / SKY_ALT0, 0.0, 1.0)
+	return clampf(dist / LEVEL_LEN, 0.0, 1.0)
+
+func _progress_text() -> String:
+	if level == "sky" and not space and not bike_on and state in ["play", "chute"]:
+		return "ALT %d m" % int(maxf(0.0, sky_alt() if state == "play" else chute_alt))
+	return "%d%%" % int(_run_progress() * 100.0)
+
+func _run_info() -> Dictionary:
+	return {"key": cur_lvl if cur_lvl != "" else retry_level, "prog": _run_progress(), "area": _area_name(), "eligible": not _secret()}
+
+# the collapse (or wave) behind you: how close, 0 far .. 1 on your heels
+func _danger() -> float:
+	if state != "play" or bike_on or space or level == "sky":
+		return 0.0
+	return clampf(1.0 - (chase - 2.0) / 16.0, 0.0, 1.0)
+
+func _fmt_time(t: float) -> String:
+	var s := int(t)
+	return "%d:%02d" % [s / 60, s % 60]
+
+# ---------------------------------------------------------------- text helpers
+func _ts(c: Control, base: int) -> void:
+	ts_nodes.append([c, base])
+	c.add_theme_font_size_override("font_size", int(base * float(S.text_size)))
+
+func _apply_text_size() -> void:
+	for t in ts_nodes:
+		if is_instance_valid(t[0]):
+			(t[0] as Control).add_theme_font_size_override("font_size", int(t[1] * float(S.text_size)))
+
+# shrink a one-line label until it fits `avail` canvas units, starting from `base`
+func _fit_label(l: Label, base: int, avail: float) -> void:
+	var f := l.get_theme_font("font")
+	var ol := l.get_theme_constant("outline_size")
+	var fs := base
+	while fs > 36 and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + ol * 2 > avail:
+		fs -= 4
+	l.add_theme_font_size_override("font_size", fs)
+
+func _fit_title() -> void:
+	if title_label != null and ui_root != null:
+		_fit_label(title_label, 130, ui_root.size.x - 90.0)
+
+func _flat(c: Color, radius: int, border: Color = Color(0, 0, 0, 0), bw: int = 0) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = c
+	s.set_corner_radius_all(radius)
+	s.border_color = border
+	s.set_border_width_all(bw)
+	return s
+
+func _card() -> PanelContainer:
+	var card := PanelContainer.new()
+	var sb := _sb(Color(0.07, 0.05, 0.035, 0.95), 40, Color(1.0, 0.92, 0.78, 0.16), 3)
+	sb.content_margin_left = 54
+	sb.content_margin_right = 54
+	sb.content_margin_top = 44
+	sb.content_margin_bottom = 54
+	card.add_theme_stylebox_override("panel", sb)
+	return card
+
+func _dim(parent: Control, a: float) -> void:
+	var dim := ColorRect.new()
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim.offset_left = -4000
+	dim.offset_top = -4000
+	dim.offset_right = 4000
+	dim.offset_bottom = 4000
+	dim.color = Color(0.03, 0.02, 0.015, a)
+	parent.add_child(dim)
+
+func _big_title(text: String, size: int) -> Label:
+	var t := Label.new()
+	t.text = text
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	t.add_theme_font_size_override("font_size", size)
+	t.add_theme_color_override("font_color", Color8(246, 233, 210))
+	t.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	t.add_theme_constant_override("outline_size", 18)
+	return t
+
+func _text(text: String, base: int, col: Color = Color(1.0, 0.94, 0.84), wrap: bool = true) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	if wrap:
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.add_theme_color_override("font_color", col)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(l, base)
+	return l
+
+# a button that needs a second tap within 3 s: for things you can't take back mid-run
+func _confirm(b: Button, label: String, armed: String, fn: Callable) -> void:
+	confirm_btns.append([b, label])
+	b.pressed.connect(func():
+		var now := Time.get_ticks_msec()
+		if b.has_meta("armed") and now - int(b.get_meta("armed")) < 3000:
+			b.remove_meta("armed")
+			b.text = label
+			fn.call()
+			return
+		b.set_meta("armed", now)
+		b.text = armed
+		get_tree().create_timer(3.0, true).timeout.connect(func():
+			if b.has_meta("armed") and Time.get_ticks_msec() - int(b.get_meta("armed")) >= 2900:
+				b.remove_meta("armed")
+				b.text = label))
+
+func _reset_confirms() -> void:
+	for c in confirm_btns:
+		var b: Button = c[0]
+		if b.has_meta("armed"):
+			b.remove_meta("armed")
+		b.text = c[1]
+
+func _close_all_ov() -> void:
+	for b in ov_stack:
+		b.visible = false
+	ov_stack.clear()
+
+# ---------------------------------------------------------------- HUD: progress bar, buttons, tips
+func _build_progress(root: Control) -> void:
+	prog_box = Control.new()
+	prog_box.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	prog_box.offset_left = 34
+	prog_box.offset_right = -250
+	prog_box.offset_top = 110
+	prog_box.offset_bottom = 128
+	prog_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_box.visible = false
+	root.add_child(prog_box)
+	var track := Panel.new()
+	track.set_anchors_preset(Control.PRESET_FULL_RECT)
+	track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	track.add_theme_stylebox_override("panel", _flat(Color(0.05, 0.03, 0.02, 0.5), 9, Color(1.0, 0.92, 0.78, 0.4), 2))
+	prog_box.add_child(track)
+	prog_fill = Panel.new()
+	prog_fill.anchor_bottom = 1.0
+	prog_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_fill.add_theme_stylebox_override("panel", _flat(Color8(232, 120, 46), 9))
+	prog_box.add_child(prog_fill)
+	# your best so far on this level, as a tick on the bar
+	prog_best = ColorRect.new()
+	prog_best.color = Color(1.0, 0.94, 0.84, 0.9)
+	prog_best.anchor_bottom = 1.0
+	prog_best.offset_left = -2
+	prog_best.offset_right = 2
+	prog_best.offset_top = -7
+	prog_best.offset_bottom = 7
+	prog_best.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_box.add_child(prog_best)
+	pct_label = Label.new()
+	pct_label.anchor_left = 1.0
+	pct_label.anchor_right = 1.0
+	pct_label.offset_left = -320
+	pct_label.offset_top = -66
+	pct_label.offset_bottom = -8
+	pct_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	pct_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	pct_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	pct_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	pct_label.add_theme_constant_override("outline_size", 10)
+	pct_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(pct_label, 42)
+	prog_box.add_child(pct_label)
+	# one-time tips, in the top third where they don't cover the road ahead
+	tip_box = CenterContainer.new()
+	tip_box.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	tip_box.offset_top = 300
+	tip_box.offset_bottom = 470
+	tip_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tip_box.modulate.a = 0.0
+	root.add_child(tip_box)
+	var pc := PanelContainer.new()
+	var tsb := _sb(Color(0.05, 0.03, 0.02, 0.74), 32)
+	tsb.content_margin_left = 36
+	tsb.content_margin_right = 36
+	tsb.content_margin_top = 18
+	tsb.content_margin_bottom = 20
+	pc.add_theme_stylebox_override("panel", tsb)
+	pc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tip_box.add_child(pc)
+	tip_label = _text("", 44)
+	tip_label.custom_minimum_size.x = 820
+	pc.add_child(tip_label)
+
+# lighter on-screen buttons: an outline over a faint fill, so the road shows through
+func _hud_style(b: Button) -> void:
+	var n := _style(Color(0.06, 0.04, 0.03, 0.16))
+	n.border_color = Color(1.0, 0.92, 0.78, 0.45)
+	n.set_border_width_all(4)
+	var pr := _style(Color(0.91, 0.47, 0.18, 0.45))
+	pr.border_color = Color(1.0, 0.85, 0.6, 0.85)
+	pr.set_border_width_all(4)
+	b.add_theme_stylebox_override("normal", n)
+	b.add_theme_stylebox_override("hover", n)
+	b.add_theme_stylebox_override("pressed", pr)
+	b.button_down.connect(func(): hud_idle = 0.0)
+
+func _update_hud(dt: float) -> void:
+	# a fade left over from the moment a run ended never sits on top of a menu: it lifts
+	if state == "menu" and black_rect.color.a > 0.0:
+		black_rect.color.a = move_toward(black_rect.color.a, 0.0, dt * 1.6)
+	# the menu shows the scene, not your arms (the bike and car previews keep their hands)
+	if state == "menu" and not bike_on:
+		for a in hands:
+			a.visible = false
+	var in_run := _in_run() and tour < 0
+	if in_run:
+		run_clock += dt
+		# a level is cleared when the run moves on to the next one
+		if cur_lvl == "":
+			cur_lvl = retry_level
+		elif retry_level != cur_lvl:
+			_level_cleared(cur_lvl)
+			cur_lvl = retry_level
+	# movement buttons: shown only while you're in control, fading back when unused
+	var want := _interactive() and _show_buttons()
+	if want and hud_a <= 0.0:
+		hud_idle = 0.0
+	hud_a = move_toward(hud_a, 1.0 if want else 0.0, dt * 6.0)
+	hud_idle += dt
+	var k := 1.0
+	if S.fade_idle and hud_idle > 4.0:
+		k = lerpf(1.0, 0.3, clampf((hud_idle - 4.0) / 0.8, 0.0, 1.0))
+	var a := float(S.button_opacity) * hud_a * k
+	for b in move_btns:
+		b.visible = hud_a > 0.0
+		b.modulate.a = a
+	var lm := str(S.look_buttons)
+	look_row.visible = hud_a > 0.0 and lm != "off" and state == "play" and level != "sky"
+	look_row.modulate.a = a
+	for b in look_side:
+		b.visible = lm == "all"
+	# progress along the level, with your best as a tick; it reddens as the collapse closes in
+	var bar := in_run and state in ["play", "bike", "carrun", "chute"]
+	prog_box.visible = bar
+	if bar:
+		prog_fill.anchor_right = _run_progress()
+		prog_fill.offset_right = 0.0
+		var c := Color8(232, 120, 46)
+		var near := _danger()
+		if near > 0.0:
+			c = c.lerp(Color8(214, 38, 28), near)
+			if near > 0.6:
+				c.a = 0.55 + 0.45 * absf(sin(run_clock * 7.0))
+		(prog_fill.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = c
+		var best := int(rec_best.get(cur_lvl, 0)) if not _secret() else 0
+		prog_best.visible = best > 0 and best < 100
+		prog_best.anchor_left = best / 100.0
+		prog_best.anchor_right = best / 100.0
+		pct_label.text = _progress_text()
+	_update_tips(dt)
+
+func _update_tips(dt: float) -> void:
+	if tip_t > 0.0:
+		tip_t -= dt
+		tip_box.modulate.a = clampf(minf(tip_t, 3.4 - tip_t) / 0.3, 0.0, 1.0)
+		return
+	tip_box.modulate.a = 0.0
+	if not _interactive() or level != "quake" or under or bike_on or state != "play" or tips_seen.size() >= 3:
+		return
+	if not tips_seen.has("steer") and run_clock > 2.5:
+		_tip("steer")
+		return
+	var pz := -dist
+	for d in things:
+		if d.done:
+			continue
+		var kind := ""
+		if d.t in ["log", "fissure"]:
+			kind = "jump"
+		elif d.t in ["beam", "drip"]:
+			kind = "duck"
+		if kind == "" or tips_seen.has(kind):
+			continue
+		var ahead: float = pz - float(d.z)
+		if ahead > 8.0 and ahead < 30.0 and absf(float(d.x) - px) < float(d.hw) + 1.5:
+			_tip(kind)
+			return
+
+func _tip(kind: String) -> void:
+	tips_seen.append(kind)
+	_save_progress()
+	tip_label.text = _tip_text(kind)
+	tip_t = 3.4
+
+func _tip_text(kind: String) -> String:
+	var keys := not touch_ui
+	var btns := _show_buttons()
+	match kind:
+		"steer":
+			if keys:
+				return "Steer with the arrow keys, A and D, or the left stick"
+			if S.motion == "tilt":
+				return "Tilt the phone to steer"
+			return "Hold the left and right arrows to steer" if btns else "Swipe left or right to steer"
+		"jump":
+			if keys:
+				return "Jump with Up, W, Space or (A)"
+			return "Tap the up arrow to jump" if btns else "Swipe up to jump"
+		"duck":
+			if keys:
+				return "Duck with Down, S or (B)"
+			return "Hold the down arrow to duck" if btns else "Swipe down to duck"
+	return ""
+
+# ---------------------------------------------------------------- end of a run
+func _finish_run(title: String, sub: String, won: bool, info: Dictionary) -> void:
+	var key: String = info.get("key", retry_level)
+	var eligible: bool = info.get("eligible", true) and not info.get("test", false)
+	var pct := 100 if won else int(floorf(clampf(float(info.get("prog", 0.0)), 0.0, 1.0) * 100.0))
+	var prev := int(rec_best.get(key, 0))
+	var new_best := false
+	if eligible and _records_on():
+		if won:
+			_level_cleared(key)
+		elif pct > prev:
+			rec_best[key] = pct
+			new_best = prev > 0
+			_save_progress()
+	_space_teardown()
+	_return_teardown()
+	flash = 0.0
+	shake = 0.0
+	cap_t = 0.0
+	tip_t = 0.0
+	_show_menu("JUST SURVIVE", LEVEL_SUBS[retry_level], "RUN")
+	if tour >= 0:
+		return
+	_show_end(title, sub, won, info, pct, prev, new_best)
+
+func _build_end() -> void:
+	end_box = Control.new()
+	end_box.set_anchors_preset(Control.PRESET_FULL_RECT)
+	end_box.visible = false
+	ov_root.add_child(end_box)
+	_dim(end_box, 0.5)
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	end_box.add_child(cc)
+	var card := _card()
+	cc.add_child(card)
+	var vb := VBoxContainer.new()
+	vb.custom_minimum_size.x = 800
+	vb.add_theme_constant_override("separation", 22)
+	card.add_child(vb)
+	end_title = _big_title("", 96)
+	vb.add_child(end_title)
+	end_why = _text("", 40, Color8(240, 222, 196))
+	vb.add_child(end_why)
+	var gap := Control.new()
+	gap.custom_minimum_size.y = 8
+	vb.add_child(gap)
+	end_area = _text("", 32, Color8(240, 150, 80), false)
+	vb.add_child(end_area)
+	end_bar = Control.new()
+	end_bar.custom_minimum_size = Vector2(0, 30)
+	vb.add_child(end_bar)
+	var track := Panel.new()
+	track.set_anchors_preset(Control.PRESET_FULL_RECT)
+	track.add_theme_stylebox_override("panel", _flat(Color(1, 1, 1, 0.12), 15))
+	end_bar.add_child(track)
+	end_fill = Panel.new()
+	end_fill.anchor_bottom = 1.0
+	end_fill.add_theme_stylebox_override("panel", _flat(Color8(232, 120, 46), 15))
+	end_bar.add_child(end_fill)
+	end_tick = ColorRect.new()
+	end_tick.color = Color(1.0, 0.94, 0.84, 0.95)
+	end_tick.anchor_bottom = 1.0
+	end_tick.offset_left = -3
+	end_tick.offset_right = 3
+	end_tick.offset_top = -8
+	end_tick.offset_bottom = 8
+	end_bar.add_child(end_tick)
+	end_stats = _text("", 38, Color(1.0, 0.94, 0.84), false)
+	vb.add_child(end_stats)
+	end_badge = _text("NEW BEST!", 46, Color8(250, 190, 120), false)
+	vb.add_child(end_badge)
+	var gap2 := Control.new()
+	gap2.custom_minimum_size.y = 12
+	vb.add_child(gap2)
+	end_again = _obtn("TRY AGAIN", 0, 150, true)
+	end_again.add_theme_font_size_override("font_size", 64)
+	end_again.pressed.connect(func():
+		_close_all_ov()
+		_start())
+	vb.add_child(end_again)
+	var menu := _obtn("Menu", 0, 110)
+	menu.pressed.connect(_back_ov)
+	vb.add_child(menu)
+
+func _show_end(title: String, sub: String, won: bool, info: Dictionary, pct: int, prev: int, new_best: bool) -> void:
+	end_title.text = title
+	_fit_label(end_title, 96, 790.0)
+	end_why.text = sub
+	end_why.visible = sub != ""
+	var eligible: bool = info.get("eligible", true)
+	var cleared := 0
+	for k in LEVEL_ORDER:
+		if rec_cleared.get(k, false):
+			cleared += 1
+	if won:
+		end_area.text = "LEVELS CLEARED: %d OF %d" % [cleared, LEVEL_ORDER.size()]
+		end_bar.visible = false
+		end_stats.text = "Time %s" % _fmt_time(run_clock)
+		end_again.text = "PLAY AGAIN"
+	else:
+		end_area.text = str(info.get("area", "")).to_upper() + ("  (SECRET)" if not eligible else "")
+		end_bar.visible = true
+		end_fill.anchor_right = pct / 100.0
+		end_fill.offset_right = 0.0
+		end_tick.visible = eligible and prev > pct
+		end_tick.anchor_left = prev / 100.0
+		end_tick.anchor_right = prev / 100.0
+		var best := maxi(prev, pct)
+		if eligible and best > 0:
+			end_stats.text = "%d%%     Best %d%%     %s" % [pct, best, _fmt_time(run_clock)]
+		else:
+			end_stats.text = "%d%%     %s" % [pct, _fmt_time(run_clock)]
+		end_again.text = "TRY AGAIN"
+	end_badge.visible = new_best
+	menu_box.visible = false
+	_open_ov(end_box)
+
+# ---------------------------------------------------------------- pause: countdown back in
+func _can_pause_now() -> bool:
+	return _can_pause() or (resume_t > 0.0 and get_tree().paused)
+
+func _resume() -> void:
+	_close_all_ov()
+	if S.resume_countdown and _interactive():
+		resume_t = RESUME_STEP * 3.0
+		count_label.visible = true
+	else:
+		_unpause()
+
+func _update_countdown(dt: float) -> void:
+	if resume_t <= 0.0:
+		return
+	resume_t -= dt / maxf(Engine.time_scale, 0.01)
+	if resume_t <= 0.0:
+		_unpause()
+		return
+	var n := int(ceilf(resume_t / RESUME_STEP))
+	var f := (resume_t - (n - 1) * RESUME_STEP) / RESUME_STEP     # 1 -> 0 through each number
+	count_label.text = str(n)
+	count_label.pivot_offset = count_label.size * 0.5
+	var s := 0.75 + 0.45 * f
+	count_label.scale = Vector2(s, s)
+	count_label.modulate.a = clampf(f * 3.0, 0.0, 1.0)
+
+func _pause_refresh() -> void:
+	pause_sub.text = _area_name()
+	for i in pause_hearts.size():
+		var h: TextureRect = pause_hearts[i]
+		h.visible = i < max_hp()
+		h.modulate = Color(0.94, 0.35, 0.24, 1.0 if i < health else 0.25)
+	var bits: Array = []
+	if state in ["play", "bike", "carrun", "chute"]:
+		bits.append(_progress_text())
+		var best := int(rec_best.get(cur_lvl, 0))
+		if best > 0 and not _secret():
+			bits.append("best %d%%" % best)
+	pause_stat.text = "     " + "  ·  ".join(bits) if bits.size() > 0 else ""
+
+# ---------------------------------------------------------------- settings controls
+func _row_base(parent: Control, label: String, show_fn: Callable) -> HBoxContainer:
+	var row := PanelContainer.new()
+	row.add_theme_stylebox_override("panel", _sb(Color(0.12, 0.085, 0.06, 0.7), 24))
+	row.custom_minimum_size.y = 118
+	row.mouse_filter = Control.MOUSE_FILTER_PASS
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 16)
+	row.add_child(hb)
+	var lab := Label.new()
+	lab.text = label
+	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lab.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	_ts(lab, 38)
+	hb.add_child(lab)
+	parent.add_child(row)
+	set_rows.append([row, null, Callable(), show_fn, false])
+	return hb
+
+func _switch_tex(on: bool) -> ImageTexture:
+	if sw_tex.has(on):
+		return sw_tex[on]
+	var w := 132
+	var h := 72
+	var r := h * 0.5
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	var track := Color8(232, 120, 46) if on else Color(1, 1, 1, 0.22)
+	var kx := (w - r) if on else r
+	for y in h:
+		for x in w:
+			var p := Vector2(x + 0.5, y + 0.5)
+			var dt := p.distance_to(Vector2(clampf(p.x, r, w - r), r)) - r
+			var at := clampf(0.5 - dt, 0.0, 1.0)
+			var dk := p.distance_to(Vector2(kx, r)) - (r - 7.0)
+			var ak := clampf(0.5 - dk, 0.0, 1.0)
+			var c := Color(track.r, track.g, track.b, track.a * at)
+			img.set_pixel(x, y, c.blend(Color(1.0, 0.965, 0.91, ak)))
+	sw_tex[on] = ImageTexture.create_from_image(img)
+	return sw_tex[on]
+
+func _knob_tex(hl: bool) -> ImageTexture:
+	if knob_tex.has(hl):
+		return knob_tex[hl]
+	var n := 60
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var r := n * 0.5
+	for y in n:
+		for x in n:
+			var d := Vector2(x + 0.5 - r, y + 0.5 - r).length()
+			var c := Color(1.0, 0.965, 0.91, clampf(r - 9.0 - d + 0.5, 0.0, 1.0))
+			if hl:
+				# a ring round the knob while it has focus
+				var ring := clampf(1.0 - absf(d - (r - 4.0)) / 3.0, 0.0, 1.0)
+				c = Color(0.91, 0.47, 0.18, ring).blend(c)
+			img.set_pixel(x, y, c)
+	knob_tex[hl] = ImageTexture.create_from_image(img)
+	return knob_tex[hl]
+
+func _row_switch(parent: Control, label: String, key: String, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var sw := Button.new()
+	sw.custom_minimum_size = Vector2(150, 96)
+	sw.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sw.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	sw.mouse_filter = Control.MOUSE_FILTER_PASS
+	var clear := StyleBoxEmpty.new()
+	for k in ["normal", "hover", "pressed", "hover_pressed"]:
+		sw.add_theme_stylebox_override(k, clear)
+	for k in ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_focus_color", "icon_hover_pressed_color"]:
+		sw.add_theme_color_override(k, Color(1, 1, 1))
+	_focusable(sw)
+	sw.pressed.connect(func():
+		S[key] = not bool(S[key])
+		_settings_changed())
+	hb.add_child(sw)
+	set_sync.append(func(): sw.icon = _switch_tex(bool(S[key])))
+
+func _row_slider(parent: Control, label: String, key: String, lo: float, hi: float, stp: float, fmt: Callable, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var sl := HSlider.new()
+	sl.min_value = lo
+	sl.max_value = hi
+	sl.step = stp
+	sl.custom_minimum_size = Vector2(340, 92)
+	sl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sl.scrollable = false
+	sl.focus_mode = Control.FOCUS_ALL
+	var track := _flat(Color(1, 1, 1, 0.16), 7)
+	track.content_margin_top = 6
+	track.content_margin_bottom = 6
+	var fill := _flat(Color8(232, 120, 46), 7)
+	fill.content_margin_top = 6
+	fill.content_margin_bottom = 6
+	sl.add_theme_stylebox_override("slider", track)
+	sl.add_theme_stylebox_override("grabber_area", fill)
+	sl.add_theme_stylebox_override("grabber_area_highlight", fill)
+	sl.add_theme_icon_override("grabber", _knob_tex(false))
+	sl.add_theme_icon_override("grabber_highlight", _knob_tex(true))
+	sl.add_theme_icon_override("grabber_disabled", _knob_tex(false))
+	hb.add_child(sl)
+	var val := Label.new()
+	val.custom_minimum_size.x = 120
+	val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	val.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	val.add_theme_color_override("font_color", Color8(250, 190, 120))
+	_ts(val, 36)
+	hb.add_child(val)
+	sl.value_changed.connect(func(v: float):
+		S[key] = v
+		_settings_changed())
+	set_sync.append(func():
+		sl.set_value_no_signal(float(S[key]))
+		val.text = str(fmt.call(float(S[key]))))
+
+# a segmented control: every choice visible, the current one filled in
+func _row_seg(parent: Control, label: String, names: Array, get_i: Callable, set_i: Callable, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var seg := HBoxContainer.new()
+	seg.add_theme_constant_override("separation", 6)
+	seg.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	hb.add_child(seg)
+	var btns: Array = []
+	var w := maxf(120.0, 480.0 / names.size())
+	for i in names.size():
+		var b := Button.new()
+		b.text = names[i]
+		b.custom_minimum_size = Vector2(w, 90)
+		b.mouse_filter = Control.MOUSE_FILTER_PASS
+		_ts(b, 32)
+		_focusable(b)
+		b.pressed.connect(func():
+			set_i.call(i)
+			_settings_changed())
+		seg.add_child(b)
+		btns.append(b)
+	set_sync.append(func():
+		var cur: int = get_i.call()
+		for j in btns.size():
+			var on: bool = j == cur
+			var bg := Color8(232, 120, 46) if on else Color(1, 1, 1, 0.07)
+			var b: Button = btns[j]
+			b.add_theme_stylebox_override("normal", _sb(bg, 22))
+			b.add_theme_stylebox_override("hover", _sb(bg.lightened(0.08), 22))
+			b.add_theme_stylebox_override("pressed", _sb(bg.darkened(0.1), 22))
+			for c in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color", "font_hover_pressed_color"]:
+				b.add_theme_color_override(c, Color8(22, 12, 5) if on else Color(1.0, 0.94, 0.84)))
+
+func _row_seg_key(parent: Control, label: String, key: String, values: Array, names: Array, show_fn: Callable = Callable()) -> void:
+	_row_seg(parent, label, names, func(): return maxi(0, values.find(S[key])), func(i: int): S[key] = values[i], show_fn)
+
+func _row_info(parent: Control, label: String, value_fn: Callable) -> void:
+	var hb := _row_base(parent, label, Callable())
+	var val := Label.new()
+	val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	val.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	val.add_theme_color_override("font_color", Color8(250, 190, 120))
+	_ts(val, 36)
+	hb.add_child(val)
+	set_rows.append([hb, val, value_fn, Callable(), false])
+
+# ---------------------------------------------------------------- extras
+func _build_extras() -> void:
+	var p := _ov_panel("EXTRAS", 230)
+	extras_box = p[0]
+	var vb: VBoxContainer = p[1]
+	_header(vb, "Your records")
+	for k in LEVEL_ORDER:
+		_row_info(vb, _level_title(k), func(): return _record_text(k))
+	_header(vb, "Watch")
+	tour_btn = _row_action(vb, "Every cutscene and secret, back to back", "Watch", func():
+		_close_all_ov()
+		_start_tour())
+	_row_action(vb, "The opening scene, then play on", "Replay", func():
+		_close_all_ov()
+		cine_seen = false
+		retry_level = "quake"
+		_update_level_btn()
+		_start())
+	_header(vb, "Help")
+	_row_action(vb, "Choose how you play: buttons, swipe or tilt", "Choose", func(): _open_onboard(Callable()))
+	var foot := _ov_footer(extras_box)
+	var done := _obtn("Done", 500, 120, true)
+	done.pressed.connect(_back_ov)
+	foot.add_child(done)
+
+# ---------------------------------------------------------------- first launch: how will you play?
+func _build_onboard() -> void:
+	var p := _ov_panel("HOW WILL YOU PLAY?", 230)
+	ob_box = p[0]
+	var vb: VBoxContainer = p[1]
+	vb.add_theme_constant_override("separation", 20)
+	_note(vb, "Pick what suits you. You can change any of this later in Settings.")
+	for s in [["buttons", "Buttons", "Arrows on screen: steer bottom-left, jump and duck on the right."],
+			["swipe", "Swipe", "Swipe left or right to steer, up to jump, down to duck. Nothing on screen."],
+			["tilt", "Tilt", "Tilt the phone to steer. Swipe up to jump and down to duck."]]:
+		# the card grows with its text (the text size setting can make it wrap more): a
+		# container holds the button (the card face, behind) and the words (in front)
+		var holder := PanelContainer.new()
+		holder.add_theme_stylebox_override("panel", StyleBoxEmpty.new())
+		holder.mouse_filter = Control.MOUSE_FILTER_PASS
+		vb.add_child(holder)
+		var b := Button.new()
+		b.mouse_filter = Control.MOUSE_FILTER_PASS
+		_focusable(b)
+		holder.add_child(b)
+		var mc := MarginContainer.new()
+		for side in ["left", "right"]:
+			mc.add_theme_constant_override("margin_" + side, 40)
+		for side in ["top", "bottom"]:
+			mc.add_theme_constant_override("margin_" + side, 24)
+		mc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		holder.add_child(mc)
+		var inner := VBoxContainer.new()
+		inner.alignment = BoxContainer.ALIGNMENT_CENTER
+		inner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		mc.add_child(inner)
+		var t := _text(s[1], 54, Color(1.0, 0.94, 0.84), false)
+		t.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		inner.add_child(t)
+		var d := _text(s[2], 34, Color(1.0, 0.94, 0.84, 0.72))
+		d.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		inner.add_child(d)
+		b.pressed.connect(func(): _ob_choose(s[0]))
+		ob_cards[s[0]] = b
+	# tilt only where there's a motion sensor to be had
+	set_rows.append([(ob_cards.tilt as Control).get_parent(), null, Callable(), func(): return touch_ui and (OS.has_feature("mobile") or OS.has_feature("web")), false])
+	set_sync.append(func():
+		for k in ob_cards:
+			var on: bool = k == ob_pick
+			var sb := _sb(Color(0.24, 0.15, 0.08, 0.96) if on else Color(0.16, 0.11, 0.08, 0.92), 30,
+				Color8(232, 120, 46) if on else Color(1.0, 0.92, 0.78, 0.15), 6 if on else 2)
+			for st in ["normal", "hover", "pressed", "hover_pressed"]:
+				(ob_cards[k] as Button).add_theme_stylebox_override(st, sb))
+	_header(vb, "Comfort")
+	_row_seg_key(vb, "Text size", "text_size", [1.0, 1.15, 1.3], ["Default", "Large", "Larger"])
+	_row_seg(vb, "Screen shake and flashes", ["Full", "Reduced"], func(): return 1 if float(S.shake) < 0.5 else 0, func(i: int):
+		S.shake = 0.25 if i == 1 else 1.0
+		S.flashes = 0.25 if i == 1 else 1.0)
+	var foot := _ov_footer(ob_box)
+	var go := _obtn("Let's go", 560, 130, true)
+	go.add_theme_font_size_override("font_size", 52)
+	go.pressed.connect(func():
+		var then := ob_then
+		ob_then = Callable()
+		_back_ov()
+		if then.is_valid():
+			then.call())
+	foot.add_child(go)
+
+func _open_onboard(then: Callable) -> void:
+	ob_then = then
+	if S.motion == "tilt":
+		ob_pick = "tilt"
+	elif S.buttons == "hide" and S.swipe:
+		ob_pick = "swipe"
+	else:
+		ob_pick = "buttons"
+	_open_ov(ob_box)
+
+func _ob_choose(k: String) -> void:
+	ob_pick = k
+	match k:
+		"buttons":
+			S.buttons = "auto"
+			if S.motion == "tilt":
+				S.motion = "off"
+		"swipe":
+			S.buttons = "hide"
+			S.swipe = true
+			if S.motion == "tilt":
+				S.motion = "off"
+		"tilt":
+			S.buttons = "hide"
+			S.swipe = true
+			S.motion = "tilt"
+			_ask_motion_permission()
+			_calibrate_tilt()
+	_settings_changed()
+
+# RUN on the main menu: the first time on a touch screen, ask how you'll play first
+func _on_run() -> void:
+	if not onboarded and touch_ui:
+		_open_onboard(_start)
+		return
+	_start()
+
+# ---------------------------------------------------------------- icons
+func _gear_tex() -> ImageTexture:
+	var n := 80
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	for y in n:
+		for x in n:
+			var cov := 0.0
+			for sy in 2:
+				for sx in 2:
+					var p := Vector2((x + 0.25 + sx * 0.5) / n - 0.5, (y + 0.25 + sy * 0.5) / n - 0.5)
+					var r := p.length()
+					var outer := 0.33 + (0.12 if cos(atan2(p.y, p.x) * 8.0) > 0.25 else 0.0)
+					if r <= outer and r >= 0.14:
+						cov += 0.25
+			img.set_pixel(x, y, Color(1, 1, 1, cov))
+	return ImageTexture.create_from_image(img)

@@ -38,10 +38,10 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
   Open `build/ios/JustSurvive.xcodeproj`, pick your iPhone and Run. The preset only writes the Xcode project (`build/` isn't committed); set your own team ID in the preset (`application/app_store_team_id`) if you're not on the same Apple team. The iOS Simulator can't run Godot 4.8's renderers, so test on a device.
 
 ## Watch the animations
-The menu's top button plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
+Extras > Watch plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
 
 ## Opening
-First start of Valley collapse plays a 12 s cinematic: driving through the redwoods, the quake hits, a redwood falls on the car, you get out, the road opens and swallows the car, RUN! A SKIP button is top right; retries skip it. `-- --nocine` skips it from the command line.
+First start of Valley collapse plays a 12 s cinematic: driving through the redwoods, the quake hits, a redwood falls on the car, you get out, the road opens and swallows the car, RUN! A SKIP button is top right. It plays once ever (remembered in `user://style.cfg`); Extras > Replay plays it again. `-- --nocine` skips it from the command line.
 
 ## Tsunami level
 - Intro: you turn and see the wave towering behind you, then PADDLE!
@@ -86,22 +86,28 @@ Snow avalanche, Volcano, Skydive, Endless mode with checkpoints.
 - The void after the jump is the same shifting purple sky as above the house, with the black hole behind him; Cthulhu is olive-green with a wrinkled brain-like head, burning eyes and a swaying beard of tentacles, and at the end he leans in and reaches for you.
 
 ## Menu, settings and controls
-- Main menu: RUN, a level picker and a difficulty picker (`<` / `>` or tap the name), Settings. Works with touch, mouse, keyboard or gamepad (arrows/D-pad move the focus, left/right change a picker, Enter/A picks).
-- Pause: the II button top right, Esc/P or Start. Resume, Restart level, Settings, Quit to menu. The game also pauses itself when the app goes to the background (Settings > Game).
+- Main menu: the title up top, then RUN, a level picker (with your best % or "Cleared" under it) and a difficulty picker (`<` / `>` or tap the name), and Extras. Settings is the gear top right. Works with touch, mouse, keyboard or gamepad (arrows/D-pad move the focus, left/right change a picker, Enter/A picks).
+- First launch on a phone (or the first RUN on any touch screen): "How will you play?" picks Buttons, Swipe or Tilt, plus text size and reduced shake/flashes. Extras and Settings > Controls can open it again.
+- One-time tips the first time you need to steer, jump and duck in Valley collapse, worded for what you play with (buttons, swipe, tilt or keyboard).
+- In a run: a progress bar along the top (altitude on the skydive) with a tick at your best; it reddens and pulses as the collapse or wave closes in. The movement buttons only show while you're in control (not in cutscenes), are outlined rather than filled, and fade back after 4 s untouched (Settings > Controls). The look buttons are one BEHIND button just above jump; "All" adds look left/right beside it.
+- Pause: the II button top right, Esc/P or Start. A card over the paused run with your hearts, progress and best: Resume (3-2-1 countdown back in, can be turned off), Restart level and Quit to menu (both need a second tap), Settings. The game also pauses itself when the app goes to the background (Settings > Game).
+- End of a run: a card with how it ended, how far you got (bar, %, best, NEW BEST), the time, TRY AGAIN (straight back in) and Menu. Wins and the special endings show levels cleared. Records live in `[progress]` in `user://style.cfg`; dev warps and god mode don't count.
+- Extras: your record on every level, the animation tour, replay the opening, the controls picker.
 - Settings (saved in `user://style.cfg`, `[settings]` section):
-  - Game: difficulty, next-level order, auto-pause, volume, vibration on/off and strength.
-  - Controls: on-screen buttons Auto (shown on touch screens until a keyboard/gamepad is used) / Show / Hide, right- or left-handed layout, button opacity, look buttons, swipe controls on/off and sensitivity, motion controls Off / Tilt to steer / Look around (gyro). Tilt has sensitivity, dead zone, invert, recentre at the start of each run, and a Set centre button; a live readout shows the tilt angle and the steering it gives.
-  - Display: look and detail (both reload the game, main menu only), screen shake and flash strength (comfort), frame-rate readout.
+  - Switches for on/off, sliders for amounts, segmented buttons for small choices; the look and difficulty keep their `<` `>` steppers. All of it works with a gamepad.
+  - Game: difficulty, next-level order, auto-pause, resume countdown, volume, vibration on/off and strength, Reset (two taps).
+  - Controls: on-screen buttons Auto (shown on touch screens until a keyboard/gamepad is used) / Show / Hide, jump and duck on the right or left, button opacity, fade when idle, look buttons Off / Behind / All, swipe controls on/off and sensitivity, motion controls Off / Tilt / Look (gyro). Tilt has sensitivity, dead zone, invert, recentre at the start of each run, and a Set centre button; a live readout shows the tilt angle and the steering it gives.
+  - Display: look and detail (both reload the game, main menu only), text size Default / Large / Larger (captions, tips, menus and settings), screen rotation (phones), screen shake and flash strength (comfort), frame-rate readout.
 - Tilt steering is analog (a little tilt steers a little); on-screen buttons, keys and swipes are full lock and win over it. A gamepad's left stick is analog too.
 - The motion sensors are switched on in `project.godot` (`input_devices/sensors/*`): Godot leaves them off by default, so the old gyro look never got any data.
 
 ## Developer menu
-Open it with the DEV button on the menu, Developer in the pause menu, or F1 / backtick / the gamepad's Back button. It's always there in debug builds; in a release build tap the build number (top right of the menu) 7 times to unlock it (Lock hides it again).
+Open it with the DEV button on the menu, Developer in the pause menu, or F1 / backtick / the gamepad's Back button. It's always there in debug builds; in a release build tap the build number (bottom of the menu) 7 times to unlock it (Lock hides it again).
 - God mode, frame rate and draw calls, an on-screen input readout (buttons, swipes, steering, tilt, gyro, gamepads, state), game speed 0.25x-4x.
 - In a run: refill hearts, take a hit, die now.
 - Warp to any level or set piece: the same test flags as the command line (`--rescue`, `--skyend --endquake`, `--carend --goleft`, ...), applied by reloading the game. They stay on until you quit to the menu.
-- Reset settings, erase all saved data (tap twice), build/engine/device info.
-- Test flags for the overlays: `--settings=game|controls|display`, `--devmenu`, `--pausemenu`.
+- Reset settings, clear progress (records, tips, the opening, the first-launch picker), erase all saved data (tap twice), build/engine/device info.
+- Test flags for the overlays: `--settings=game|controls|display`, `--devmenu`, `--pausemenu`, `--onboard`, `--extras`, `--endcard`, `--endwin`.
 
 ## Screens, rotation and foldables
 - The game runs in portrait or landscape (`window/handheld/orientation=6`, sensor). Menus turn with the phone; during a run the screen stays as it is, so tilting to steer can't flip it. Settings > Display > Screen rotation: Auto / Portrait / Landscape (phones only).
