@@ -731,7 +731,8 @@ func _ready() -> void:
 			_clear_things()
 			next_z = -1e9
 			_spawn_topple(-dist - 70.0)
-			var td: Dictionary = things[things.size() - 1]
+			# not simply the last thing added: a big one adds its squid arm after itself
+			var td: Dictionary = things.filter(func(x): return x.t == "topple").back()
 			if not td.hole:
 				td["hole"] = true
 				_squid_arm(td, td.n, td.hh, td.len * 2.0)
@@ -3866,7 +3867,7 @@ func _squid_arm(d: Dictionary, b: Node3D, h: float, w: float) -> void:
 	d["arm_segs"] = segs
 	d["arm_anchor"] = Vector3(side * 26.0, -2.0, d.z - 6.0)
 	d["arm_attach"] = Vector3(side * 2.9, h * 0.62, 0)
-	_add_thing("scenery", holder, 0, d.z, 0)
+	_add_thing("scenery", holder, 0, d.z, 0, d.len)     # same length as the building, so they're removed together
 	_squid_arm_update(d)
 
 func _squid_arm_update(d: Dictionary) -> void:
@@ -3880,9 +3881,9 @@ func _squid_arm_update(d: Dictionary) -> void:
 		var t1 := float(i + 1) / n
 		var p0: Vector3 = a.lerp(c, t0).lerp(c.lerp(bpt, t0), t0)
 		var p1: Vector3 = a.lerp(c, t1).lerp(c.lerp(bpt, t1), t1)
-		var mi: MeshInstance3D = segs[i]
-		if not is_instance_valid(mi):
+		if not is_instance_valid(segs[i]):     # before the typed variable: assigning a freed node to it is an error
 			return
+		var mi: MeshInstance3D = segs[i]
 		var seg_d := p1 - p0
 		mi.look_at_from_position((p0 + p1) * 0.5, p1, Vector3.RIGHT if absf(seg_d.normalized().y) > 0.99 else Vector3.UP)
 		mi.rotate_object_local(Vector3.RIGHT, -PI * 0.5)
