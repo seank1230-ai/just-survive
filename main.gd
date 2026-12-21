@@ -660,6 +660,10 @@ var sub_label: Label
 var menu_box: Control
 var play_btn: Button
 var look_row: Control
+# every button and label lives in ui_root: kept inside the screen's safe area (notches,
+# rounded corners, home indicator) and scaled down when that area is smaller than UI_DESIGN
+var ui_root: Control
+const UI_DESIGN := Vector2(1080, 1920)
 
 func _ready() -> void:
 	randomize()
@@ -13998,6 +14002,36 @@ func _heart_tex() -> ImageTexture:
 			img.set_pixel(x, y, Color(1, 1, 1, 1.0 if inside else 0.0))
 	return ImageTexture.create_from_image(img)
 
+# Fit ui_root to the part of the screen the controls can safely use, on any screen size or
+# shape: phones with notches and rounded corners, foldables changing size mid-run, desktop and
+# browser windows. Runs at start and whenever the window changes size.
+func _layout_ui() -> void:
+	if ui_root == null:
+		return
+	var vp := get_viewport()
+	var safe := vp.get_visible_rect()     # canvas units (the stretched 1080x1920 design space)
+	if OS.get_name() in ["iOS", "Android"]:
+		# the OS reports the safe area in screen pixels; convert it to canvas units
+		var sa := Rect2(DisplayServer.get_display_safe_area())
+		sa.position -= Vector2(DisplayServer.window_get_position())
+		var win := Rect2(Vector2.ZERO, Vector2(DisplayServer.window_get_size()))
+		sa = sa.intersection(win)
+		if sa.has_area():
+			var to_canvas := vp.get_final_transform().affine_inverse()
+			var s_rect := (to_canvas * sa).intersection(safe)
+			if s_rect.has_area():
+				safe = s_rect
+	_fit_ui(safe)
+
+# Place ui_root over `safe` (canvas units).
+func _fit_ui(safe: Rect2) -> void:
+	# shrink everything evenly when the safe area is smaller than the layout was designed for,
+	# so no button ever ends up off screen or overlapping another
+	var k := minf(1.0, minf(safe.size.x / UI_DESIGN.x, safe.size.y / UI_DESIGN.y))
+	ui_root.position = safe.position
+	ui_root.scale = Vector2(k, k)
+	ui_root.size = safe.size / k
+
 func _arrow_tex(dir: Vector2) -> ImageTexture:
 	var n := 112
 	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
@@ -14042,10 +14076,17 @@ func _btn(text: String, ax: float, ay: float, ox: float, oy: float, w: float, h:
 func _build_ui() -> void:
 	var cl := CanvasLayer.new()
 	add_child(cl)
-	var root := Control.new()
-	root.set_anchors_preset(Control.PRESET_FULL_RECT)
-	root.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	cl.add_child(root)
+	# full-screen effects (vignette, flashes, fades) cover the whole screen, edges included
+	var full := Control.new()
+	full.set_anchors_preset(Control.PRESET_FULL_RECT)
+	full.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cl.add_child(full)
+	ui_root = Control.new()
+	ui_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	full.add_child(ui_root)
+	var root := ui_root
+	get_viewport().size_changed.connect(_layout_ui, CONNECT_DEFERRED)
+	_layout_ui()
 
 	# stamina vignette (the only "HUD")
 	var vig := ColorRect.new()
@@ -14065,17 +14106,17 @@ void fragment() {
 	vignette_mat = ShaderMaterial.new()
 	vignette_mat.shader = sh
 	vig.material = vignette_mat
-	root.add_child(vig)
+	full.add_child(vig)
 	flash_rect = ColorRect.new()
 	flash_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
 	flash_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	flash_rect.color = Color(1, 1, 1, 0)
-	root.add_child(flash_rect)
+	full.add_child(flash_rect)
 	black_rect = ColorRect.new()
 	black_rect.set_anchors_preset(Control.PRESET_FULL_RECT)
 	black_rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	black_rect.color = Color(0, 0, 0, 0)
-	root.add_child(black_rect)
+	full.add_child(black_rect)
 	cap_label = Label.new()
 	cap_label.set_anchors_preset(Control.PRESET_FULL_RECT)
 	cap_label.offset_top = -560
@@ -14161,6 +14202,8 @@ void fragment() {
 
 	# look row
 	look_row = Control.new()
+	# full rect, so the LOOK buttons' centre anchor is the screen centre (not the top-left corner)
+	look_row.set_anchors_preset(Control.PRESET_FULL_RECT)
 	look_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	root.add_child(look_row)
 	# back to the main menu from anywhere in a run
@@ -14200,6 +14243,11 @@ void fragment() {
 	menu_box.set_anchors_preset(Control.PRESET_FULL_RECT)
 	var dim := ColorRect.new()
 	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	# reach past the safe area (and any scaling) to the real screen edges
+	dim.offset_left = -4000
+	dim.offset_top = -4000
+	dim.offset_right = 4000
+	dim.offset_bottom = 4000
 	dim.color = Color(0.04, 0.027, 0.02, 0.3)
 	menu_box.add_child(dim)
 	title_label = Label.new()
