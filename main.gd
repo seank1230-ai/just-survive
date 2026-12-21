@@ -612,6 +612,7 @@ var tab_brown := PackedFloat32Array()
 var tab_i := 0
 var audio: AudioStreamPlayer
 var playback: AudioStreamGeneratorPlayback
+var music: Node             # stage music from stems (music.gd), if music/<stage>/ has any
 var a_brown := 0.0
 var a_rum := 0.0
 var a_lp1 := 0.0
@@ -4827,6 +4828,7 @@ func _crack_mesh() -> ArrayMesh:
 # the kayak is hoisted onto the deck, then full throttle, lift-off and a climb into the clouds
 func _start_rescue() -> void:
 	state = "rescue"
+	music.cue("plane")
 	jt = 0.0
 	r_p0 = -dist
 	r_dist0 = dist
@@ -6347,6 +6349,7 @@ func _build_ufo(u: Node3D) -> void:
 
 func _enter_rift() -> void:
 	state = "riftfall"
+	music.cue("rip")
 	jt = 0.0
 	space_built = false
 	shake = 1.3
@@ -12583,10 +12586,12 @@ func _carrun_tail(dt: float) -> void:
 	# the trail runs out at the main road: left for home, right for the main road out
 	# every secret found this run: no fork in the road - it becomes the rainbow bridge
 	if found_all() and bt > J_T - 170.0:
+		music.cue("choice")
 		_start_rainbow()
 		return
 	if bt > J_T - 170.0 and not c_asked:
 		c_asked = true
+		music.cue("junction")
 		_say("LEFT: GO HOME  RIGHT: CONTINUE  PRESS DOWN TO TAKE A SHORT REST")
 		cap_t = 4.0
 		a_thumps.append([0.0, 0.6, 0.0])
@@ -12604,6 +12609,7 @@ func _carrun_tail(dt: float) -> void:
 	if bt >= car_end and c_turn == 0:
 		var args: PackedStringArray = _args()
 		c_turn = c_pick if c_pick != 0 else 2
+		music.cue("choice")
 		if "--stay" in args:
 			c_turn = 2
 		if c_turn == 2:
@@ -13908,6 +13914,8 @@ func _update_tour(dt: float) -> void:
 
 # ---------------------------------------------------------------- audio
 func _build_audio() -> void:
+	music = preload("res://music.gd").new()
+	add_child(music)
 	var gen := AudioStreamGenerator.new()
 	gen.mix_rate = SR
 	gen.buffer_length = 0.12
@@ -13938,6 +13946,18 @@ func _build_audio() -> void:
 		tab_brown[i] = br
 		tab_rum[i] = ru
 		tab_breath[i] = l1 - l2
+
+# the stage whose music should play: none in menus and the animation tour
+func _music_stage() -> String:
+	if not _in_run() or tour >= 0:
+		return ""
+	return cur_lvl if cur_lvl != "" else retry_level
+
+# how far through the stage you are, 0..1: this (or how close the danger is) brings the stems in
+func _music_progress() -> float:
+	if retry_level == "car" and not car_mode:
+		return 0.0     # still climbing into the car: progress reads as the end of the bike ride
+	return _run_progress()
 
 # targets follow danger (collapse close behind), exertion (low stamina) and tremors;
 # the sample loop mixes brown-noise rumble, band-passed breathing, lub-dub heartbeat, steps
@@ -14492,6 +14512,7 @@ func _show_menu(title: String, sub: String, btn: String) -> void:
 # ---------------------------------------------------------------- game flow
 func _start() -> void:
 	start_frame = Engine.get_process_frames()
+	music.restart()
 	black_rect.color.a = 0.0
 	run_clock = 0.0
 	cur_lvl = ""
@@ -14785,6 +14806,8 @@ func _process(dt: float) -> void:
 		hearts[i][1].modulate = Color(0.94, 0.35, 0.24, 1.0 if full else 0.25)
 		hearts[i][0].modulate = Color(1.0, 0.12, 0.05, (0.25 + 0.45 * beat) if full else 0.0)
 	_update_audio(dt)
+	var prog := _music_progress()
+	music.update(dt, _music_stage(), maxf(_danger(), prog), prog)
 	vignette_mat.set_shader_parameter("amount", clamp(pow(1.0 - stamina, 2.0) * 0.9, 0.0, 1.0))
 	var low := 0.0
 	if state == "play":
@@ -15381,7 +15404,9 @@ func _update_camera(dt: float) -> void:
 # [look] (as before), everything else in [settings]. All of it is built in code like the rest.
 const SETTINGS_FILE := "user://style.cfg"
 const SET_DEFAULTS := {
-	"volume": 1.0,
+	"volume": 1.0,              # everything
+	"music_volume": 1.0,        # the stage music (music.gd)
+	"sfx_volume": 1.0,          # rumble, breathing, heartbeat
 	"haptics": true,
 	"haptic_strength": 1.0,
 	"shake": 1.0,
@@ -15452,6 +15477,8 @@ func _apply_settings() -> void:
 	var v := float(S.volume)
 	AudioServer.set_bus_mute(0, v <= 0.001)
 	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(v, 0.001)))
+	music.volume = float(S.music_volume)
+	audio.volume_db = linear_to_db(maxf(float(S.sfx_volume), 0.0001))
 	Engine.set_meta("dev_unlocked", bool(S.dev_unlocked))
 	if fps_label:
 		fps_label.visible = bool(S.show_fps)
@@ -16167,6 +16194,8 @@ func _build_settings() -> void:
 	_row_switch(g, "3-2-1 countdown when you resume", "resume_countdown")
 	_header(g, "Sound & vibration")
 	_row_slider(g, "Volume", "volume", 0.0, 1.0, 0.05, _pct)
+	_row_slider(g, "Music volume", "music_volume", 0.0, 1.0, 0.05, _pct)
+	_row_slider(g, "SFX volume", "sfx_volume", 0.0, 1.0, 0.05, _pct)
 	_row_switch(g, "Vibration", "haptics")
 	_row_slider(g, "Vibration strength", "haptic_strength", 0.25, 1.0, 0.05, _pct, func(): return S.haptics)
 	_header(g, "Reset")
