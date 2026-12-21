@@ -16466,17 +16466,20 @@ func _cycle_level(d: int) -> void:
 # with the phone; during a run it stays as it is, so tilting to steer can never flip it.
 const OV_MAX_W := 1200.0        # overlay panels stay this wide (canvas units) on wide screens
 var screen_shape := ""          # "portrait" / "landscape", from the window
-var screen_size := Vector2.ZERO
+var screen_size := Vector2.ZERO  # the window in real pixels: canvas units barely change when a foldable opens
+var unlock_t := 0.0             # just after a fold, let the screen turn even mid-run
 var orient_set := -1
 
 func _screen_changed(vs: Vector2) -> void:
 	var shape := "landscape" if vs.x > vs.y * 1.05 else "portrait"
-	var big := screen_size != Vector2.ZERO and (absf(vs.x - screen_size.x) > screen_size.x * 0.12 or absf(vs.y - screen_size.y) > screen_size.y * 0.12)
+	var px_size := Vector2(DisplayServer.window_get_size())
+	var big := screen_size != Vector2.ZERO and (absf(px_size.x - screen_size.x) > screen_size.x * 0.12 or absf(px_size.y - screen_size.y) > screen_size.y * 0.12)
 	var changed := screen_shape != "" and (shape != screen_shape or big)
 	screen_shape = shape
-	screen_size = vs
+	screen_size = px_size
 	if not changed:
 		return
+	unlock_t = 1.0
 	# the phone was folded, unfolded or turned: the safe area can settle a moment after the size,
 	# so fit the UI again shortly, and give the player a breather if a run is on
 	get_tree().create_timer(0.25).timeout.connect(_layout_ui)
@@ -16484,6 +16487,7 @@ func _screen_changed(vs: Vector2) -> void:
 		_pause()
 
 func _update_orientation() -> void:
+	unlock_t = maxf(0.0, unlock_t - get_process_delta_time())
 	if not OS.has_feature("mobile"):
 		return
 	var o := DisplayServer.SCREEN_SENSOR
@@ -16493,7 +16497,7 @@ func _update_orientation() -> void:
 		"landscape":
 			o = DisplayServer.SCREEN_SENSOR_LANDSCAPE
 		_:
-			if _in_run() and not get_tree().paused:
+			if _in_run() and not get_tree().paused and unlock_t <= 0.0:
 				o = DisplayServer.SCREEN_SENSOR_LANDSCAPE if screen_shape == "landscape" else DisplayServer.SCREEN_PORTRAIT
 	if o != orient_set:
 		orient_set = o
