@@ -393,13 +393,13 @@ var phone := false             # running on a phone or in a web browser
 var fps_label: Label           # frame-rate readout, shown only in debug/test builds
 var fps_t := 0.0
 var fps_worst := 0.0
-var perf_log := "--perf" in OS.get_cmdline_user_args()   # print the readout to the console too
+var perf_log := "--perf" in _args()   # print the readout to the console too
 var perf_dumped := false
 var shots_taken := {}
 var shots_done := false
 # test-only flags (debug builds): --god can't be hurt in the sky, --autorift flies into the rip
-var test_god := OS.is_debug_build() and "--god" in OS.get_cmdline_user_args()
-var test_autorift := OS.is_debug_build() and "--autorift" in OS.get_cmdline_user_args()
+var test_god := (_dev_ok() and "--god" in _args() or bool(Engine.get_meta("dev_god", false)))
+var test_autorift := _dev_ok() and "--autorift" in _args()
 
 # --perf only: which meshes in the scene cost the most triangles (grouped by shape and parent)
 func _perf_dump() -> void:
@@ -486,7 +486,9 @@ var TPAL := {
 var level := "quake"
 var retry_level := "quake"
 var jt := 0.0                 # jump / intro cinematic clock
-var flash := 0.0              # white screen flash: lightning, the splash
+var flash := 0.0:             # white screen flash: lightning, the splash
+	set(v):
+		flash = v if v <= flash else flash + (v - flash) * fx_flash
 var boost := 0.0              # paddle burst timer
 var brace := false
 var whirl_pull := 0.0
@@ -583,7 +585,9 @@ var stamina := 1.0
 var chase := 22.0            # gap between player and the collapsing wall
 var invuln := 0.0
 var hurt := 0.0
-var shake := 0.0
+var shake := 0.0:
+	set(v):
+		shake = v if v <= shake else shake + (v - shake) * fx_shake
 var buzz_t := 0.0
 var boulder_t := 2.0
 var mud_t := 6.0
@@ -667,7 +671,14 @@ const UI_DESIGN := Vector2(1080, 1920)
 
 func _ready() -> void:
 	randomize()
+	# the UI keeps running while paused; the 3D world (and its particles) is pausable
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	S.show_fps = OS.is_debug_build()     # test builds show the frame rate, as before
 	_load_style()
+	_load_progress()
+	if perf_log:
+		S.show_fps = true
+	_setup_input()
 	var pal: Dictionary = PAL[style]
 	FOG = pal.FOG
 	SKY_TOP = pal.SKY_TOP
@@ -689,8 +700,13 @@ func _ready() -> void:
 	_build_ui()
 	_build_audio()
 	_fill_scenery()
+	_build_overlays()
+	_apply_settings()
 	_show_menu("JUST SURVIVE", "Valley collapse\nRun. Jump. Duck. Don't stop.", "RUN")
-	var args := OS.get_cmdline_user_args()
+	if Engine.has_meta("reopen_settings"):
+		_open_settings(str(Engine.get_meta("reopen_settings")))
+		Engine.remove_meta("reopen_settings")
+	var args := _args()
 	if "--sky" in args:
 		retry_level = "sky"
 	if "--bike" in args:
@@ -845,6 +861,24 @@ func _ready() -> void:
 		next_z = -dist - 30.0
 		next_tree_z = -dist
 		_fill_scenery()
+	# test: open an overlay at start (--settings=game|controls|display, --devmenu, --pausemenu)
+	for a in args:
+		if a.begins_with("--settings="):
+			_open_settings(a.get_slice("=", 1))
+	if "--devmenu" in args:
+		_open_dev()
+	if "--pausemenu" in args:
+		_pause()
+	if "--onboard" in args:
+		_open_onboard(Callable())
+	elif "--extras" in args:
+		_open_ov(extras_box)
+	elif "--endcard" in args or "--endwin" in args:
+		var win := "--endwin" in args
+		_finish_run("YOU SURVIVED" if win else "YOU DIDN'T MAKE IT", "You made it through every level." if win else "You ran into a fallen redwood. Jump it.",
+			win, {"key": "quake", "prog": 0.37, "area": "Valley collapse", "test": true})
+	elif not onboarded and OS.has_feature("mobile") and ov_stack.is_empty() and state == "menu":
+		_open_onboard(Callable())
 
 func _load_style() -> void:
 	phone = OS.has_feature("web") or OS.has_feature("mobile")
@@ -858,7 +892,11 @@ func _load_style() -> void:
 		ultra = cfg.get_value("look", "ultra", false) and not lite
 		difficulty = cfg.get_value("look", "difficulty", difficulty)
 		surprise = cfg.get_value("look", "surprise", surprise)
-	for a in OS.get_cmdline_user_args():
+		for k in SET_DEFAULTS:
+			S[k] = cfg.get_value("settings", k, S[k])
+		if typeof(S.look_buttons) == TYPE_BOOL:
+			S.look_buttons = "behind" if S.look_buttons else "off"
+	for a in _args():
 		match a:
 			"--ps1": style = "ps1"
 			"--cel": style = "cel"
@@ -875,14 +913,8 @@ func _load_style() -> void:
 				ultra = true
 
 func _save_and_reload(key: String, value) -> void:
-	var cfg := ConfigFile.new()
-	cfg.load("user://style.cfg")
-	cfg.set_value("look", "style", style)
-	cfg.set_value("look", "lite", lite)
-	cfg.set_value("look", "ultra", ultra)
-	cfg.set_value("look", "difficulty", difficulty)
-	cfg.set_value("look", key, value)
-	cfg.save("user://style.cfg")
+	_save_settings({key: value})
+	get_tree().paused = false
 	get_tree().reload_current_scene()
 
 func _toggle_style() -> void:
@@ -905,6 +937,7 @@ func _build_viewport() -> void:
 	var layer := CanvasLayer.new()
 	layer.layer = -1
 	add_child(layer)
+	layer.process_mode = Node.PROCESS_MODE_PAUSABLE
 	svc = SubViewportContainer.new()
 	svc.set_anchors_preset(Control.PRESET_FULL_RECT)
 	svc.stretch = true
@@ -943,6 +976,7 @@ func _on_resize() -> void:
 	var shrink := maxi(1, int(round(vs.y / rows)))
 	svc.stretch_shrink = shrink
 	post_mat.set_shader_parameter("res", vs / shrink)
+	_screen_changed(vs)
 
 # ---------------------------------------------------------------- textures / materials / meshes
 # tiny 32x32 greyscale textures, multiplied by a tint in the shader
@@ -2673,7 +2707,7 @@ func _update_ramp(d: Dictionary, dt: float, pz: float) -> void:
 			shake = max(shake, 0.9)
 			a_thumps.append([0.0, 1.5, 0.0])
 			a_hits.append([0.0, 4.0])
-			Input.vibrate_handheld(300)
+			_buzz(300)
 			_burst(Vector3(0, 0.5, d.z - RAMP_L), 30, DIRT)
 			_say("JUMP!")
 		return
@@ -2821,7 +2855,7 @@ func _update_cave(d: Dictionary, dt: float, pz: float) -> void:
 			shake = max(shake, 1.0)
 			a_thumps.append([0.0, 1.6, 0.0])
 			a_hits.append([0.0, 5.0])
-			Input.vibrate_handheld(350)
+			_buzz(350)
 			_burst(Vector3(0, 0.4, d.z - CAVE_LD * 0.5), 30, DIRT)
 			_say("THE ROAD'S GIVING WAY!")
 		return
@@ -2874,7 +2908,7 @@ func _start_under() -> void:
 	shake = 1.0
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.6, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 
 # tumbling down a shaft into the dark, then the underworld fades up around you
 func _update_underfall(dt: float) -> void:
@@ -3294,7 +3328,7 @@ func _start_deep() -> void:
 	shake = 1.0
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.4, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 
 func _update_deepfall(dt: float) -> void:
 	jt += dt
@@ -3904,7 +3938,7 @@ func _update_topple(d: Dictionary, dt: float, pz: float) -> void:
 			flash = max(flash, 0.25)
 			a_hits.append([0.0, 6.0])
 			a_thumps.append([0.0, 1.6, 0.0])
-			Input.vibrate_handheld(300)
+			_buzz(300)
 			if d.hole:
 				_squid_arm_update(d)
 				_topple_hole(d)
@@ -4051,7 +4085,7 @@ func _start_sucked(wx: float, wz: float) -> void:
 	shake = 1.0
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.6, 0.0])
-	Input.vibrate_handheld(600)
+	_buzz(600)
 	_say("PULLED UNDER")
 
 func _update_sucked(dt: float) -> void:
@@ -4155,7 +4189,7 @@ func _start_tremor(mag: float, dir: float, dur: float) -> void:
 	tr_dur = dur
 	tr_dir = dir
 	tr_mag = mag
-	Input.vibrate_handheld(int(dur * 1000.0), clamp(mag, 0.3, 1.0))
+	_buzz(int(dur * 1000.0), clamp(mag, 0.3, 1.0))
 	a_thumps.append([0.0, 0.9 * mag, 0.0])
 	for i in int(round(3.0 + mag * 3.0)):
 		if i == 0:
@@ -4339,7 +4373,7 @@ func _spawn_mudslide() -> void:
 	d["pour"] = pour
 	d["go"] = false
 	shake = max(shake, 0.7)
-	Input.vibrate_handheld(300)
+	_buzz(300)
 	_burst(Vector3(side * (_mud_x(MUD_TOP) - 0.5), MUD_TOP, zc), 14, DIRT)
 	a_hits.append([0.0, 2.5])
 
@@ -4363,7 +4397,7 @@ func _update_mudslide(d: Dictionary, dt: float, pz: float) -> void:
 			d.go = true
 			d.spray.emitting = true
 			shake = 1.0
-			Input.vibrate_handheld(400)
+			_buzz(400)
 		d.front = clamp(d.front - side * MUD_SPEED * dt, -WALL_X, WALL_X)
 	var front: float = d.front
 	var width := absf(side * WALL_X - front)
@@ -4578,7 +4612,7 @@ func _start_jump() -> void:
 	_say("JUMP!")
 	a_hits.append([0.0, 2.0])
 	a_thumps.append([0.0, 1.0, 0.0])
-	Input.vibrate_handheld(120)
+	_buzz(120)
 
 func _update_jump(dt: float) -> void:
 	jt += dt
@@ -4592,7 +4626,7 @@ func _update_jump(dt: float) -> void:
 		shake = 1.0
 		a_hits.append([0.0, 5.0])
 		a_thumps.append([0.0, 1.6, 0.0])
-		Input.vibrate_handheld(350)
+		_buzz(350)
 		if tour >= 0:
 			_begin_tsunami()
 		else:
@@ -4666,6 +4700,7 @@ func _finish_cine() -> void:
 		_tour_next()
 		return
 	cine_seen = true
+	_save_progress()
 	px = clamp(px, -LANE_LIMIT, LANE_LIMIT)
 	if px > -2.0:
 		px = -4.2
@@ -4674,7 +4709,7 @@ func _finish_cine() -> void:
 	chase = 22.0
 	next_z = -dist - 45.0
 	state = "play"
-	Input.vibrate_handheld(60)
+	_buzz(60)
 
 func _update_cine(dt: float) -> void:
 	jt += dt
@@ -4711,7 +4746,7 @@ func _update_cine(dt: float) -> void:
 			a_hits.append([0.0, 6.0])
 			a_thumps.append([0.0, 1.8, 0.0])
 			a_thumps.append([0.12, 1.2, 0.0])
-			Input.vibrate_handheld(400)
+			_buzz(400)
 			_burst(Vector3(0.0, 1.2, car_z - 1.5), 16, SNAP_TIP)
 			# the windscreen shatters into cracks
 			var cr := _mi(_crack_mesh(), Vector3(0.1, 0.05, -0.86), _unshaded(Color(0.92, 0.96, 1.0, 0.75)), cockpit, false)
@@ -4758,7 +4793,7 @@ func _update_cine(dt: float) -> void:
 		said_run = true
 		_say("RUN!")
 		a_thumps.append([0.0, 1.6, 0.0])
-		Input.vibrate_handheld(150)
+		_buzz(150)
 	if t >= 12.0:
 		_finish_cine()
 
@@ -4818,7 +4853,7 @@ func _start_rescue() -> void:
 	plane.position = Vector3(5.0, 44.0, r_p0 + 60.0)
 	_say("A PLANE!")
 	a_thumps.append([0.0, 1.2, 0.0])
-	Input.vibrate_handheld(80)
+	_buzz(80)
 
 func _finish_rescue() -> void:
 	plane.visible = false
@@ -4897,7 +4932,7 @@ func _update_skyintro(dt: float) -> void:
 		shake = 1.6
 		a_hits.append([0.0, 6.0])
 		a_thumps.append([0.0, 1.8, 0.0])
-		Input.vibrate_handheld(500)
+		_buzz(500)
 		_burst(plane.position + Vector3(0, 3.0, -1.0), 30, Color8(255, 220, 120))
 		_say("MAYDAY!")
 	if t > 1.3:
@@ -4915,7 +4950,7 @@ func _update_skyintro(dt: float) -> void:
 		a_thumps.append([0.0, 1.2, 0.0])
 	if t >= 4.4 and t - dt < 4.4:
 		a_hits.append([0.0, 3.0])
-		Input.vibrate_handheld(200)
+		_buzz(200)
 	if t >= 6.0:
 		alarm.light_energy = 0.0
 		crash_on = true
@@ -4968,7 +5003,7 @@ func _update_skyintro(dt: float) -> void:
 		buddy.position = Vector3(2.4, sky_alt() - 3.6, -7.5)
 		state = "play"
 		_say("IT'S GOING TO BLOW!")
-		Input.vibrate_handheld(80)
+		_buzz(80)
 
 func _skyintro_cam(dt: float) -> void:
 	var t := jt
@@ -5017,7 +5052,7 @@ func _update_rescue(dt: float) -> void:
 		if t >= 1.3 and t - dt < 1.3:
 			shake = 0.9
 			a_hits.append([0.0, 5.0])
-			Input.vibrate_handheld(300)
+			_buzz(300)
 		if t >= 3.9 and t - dt < 3.9:
 			_burst(Vector3(0, 0.5, r_p0 - 68.0), 30, tp.FOAM)
 			shake = 0.6
@@ -5080,7 +5115,7 @@ func _update_rescue(dt: float) -> void:
 		shake = 1.3
 		a_hits.append([0.0, 6.0])
 		a_thumps.append([0.0, 1.8, 0.0])
-		Input.vibrate_handheld(400)
+		_buzz(400)
 	# spray streaming off the crest
 	if fmod(t, 0.25) < dt:
 		_burst(Vector3(randf_range(-6.0, 6.0), 7.5, wf + 2.0), 6, tp.FOAM)
@@ -5116,7 +5151,7 @@ func _update_rescue(dt: float) -> void:
 			shake = 0.7
 			a_hits.append([0.0, 3.0])
 			a_thumps.append([0.0, 1.0, 0.0])
-			Input.vibrate_handheld(150)
+			_buzz(150)
 	elif t < 10.5:
 		# on board: turn round and move up to the open gate, looking down the ramp at the wave
 		var u2 := _smooth((t - 9.6) / 0.9)
@@ -5127,7 +5162,7 @@ func _update_rescue(dt: float) -> void:
 		if t >= 10.4 and t - dt < 10.4:
 			_say("FULL THROTTLE")
 			a_thumps.append([0.0, 1.4, 0.0])
-			Input.vibrate_handheld(250)
+			_buzz(250)
 	elif t < PULL_T:
 		dist = -(pp.z + 3.1)
 		py = pp.y + 0.9
@@ -5213,7 +5248,7 @@ func _update_crash(dt: float) -> void:
 		_burst(pp + Vector3(0, 4, 0), 30, Color8(60, 52, 48))
 		a_thumps.append([0.0, 1.6, 0.0])
 		a_hits.append([0.0, 3.0])
-		Input.vibrate_handheld(150)
+		_buzz(150)
 		# a fireball, then a column of black smoke left rising off the slope
 		var fx := _node(pp)
 		var fbm := SphereMesh.new()
@@ -5299,7 +5334,7 @@ func _crash_breakup() -> void:
 	crash_smoke.scale_amount_max = 11.0
 	flash = max(flash, 0.9)
 	shake = 1.8
-	Input.vibrate_handheld(400)
+	_buzz(400)
 	_sky_blast(plane.position + Vector3(0, 2.0, 2.0), 9.0)
 	for i in (6 if lite else 9):
 		_sky_debris(plane.position + Vector3(randf_range(-5, 5), randf_range(0, 4), randf_range(-2, 4)), i < 2, spd)
@@ -5331,7 +5366,7 @@ func _sky_blast(pos: Vector3, r: float) -> void:
 	a_thumps.append([0.0, 1.4, 0.0])
 	shake = max(shake, 0.9)
 	flash = max(flash, 0.25)
-	Input.vibrate_handheld(120)
+	_buzz(120)
 	var d := _add_thing("sblast", b, pos.x, pos.z, 0, 0.0)
 	d["age"] = 0.0
 	d["r"] = r
@@ -5377,13 +5412,9 @@ func _update_sky(dt: float) -> void:
 	if crash_on:
 		_update_crash(dt)
 	var p: float = clamp((SKY_ALT0 - sky_path(dist)) / (SKY_ALT0 - SKY_CHUTE), 0.0, 1.0)
-	var dirx := 0.0
-	if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A):
-		dirx -= 1.0
-	if _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D):
-		dirx += 1.0
+	var dirx := _steer()
 	var diry := 0.0
-	if _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S):
+	if _h("d"):
 		diry -= 1.0
 	if inp_up():
 		diry += 1.0
@@ -5415,7 +5446,7 @@ func _update_sky(dt: float) -> void:
 			next_z -= randf_range(40.0, 70.0) * DIFF_GAP[difficulty] * SKY_EASE[difficulty]
 			continue
 		var r := randf()
-		if "--planes" in OS.get_cmdline_user_args():
+		if "--planes" in _args():
 			_sky_plane(next_z, speed)
 		elif r < 0.45:
 			_sky_flock(next_z)
@@ -5453,7 +5484,7 @@ func _update_sky(dt: float) -> void:
 		_start_chute()
 
 func inp_up() -> bool:
-	return _h("u") or Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_SPACE)
+	return _h("u")
 
 # a thing's world height from its offset above the glide path at its own distance
 func _sky_y(z: float, h: float) -> float:
@@ -5725,7 +5756,7 @@ func _update_sky_things(dt: float, pz: float) -> void:
 					d["roar"] = true
 					a_hits.append([0.0, 5.0])
 					a_thumps.append([0.0, 1.0, 0.0])
-					Input.vibrate_handheld(200)
+					_buzz(200)
 				if d.behind:
 					gone = d.age > 4.0 and n.position.z > pz + 60.0
 				else:
@@ -5748,7 +5779,7 @@ func _update_sky_things(dt: float, pz: float) -> void:
 				n.rotation.y += dt * 2.0
 				if n.position.distance_to(me) < 2.6:
 					health = min(health + 1, max_hp())
-					Input.vibrate_handheld(40)
+					_buzz(40)
 					a_thumps.append([0.0, 0.6, 0.0])
 					gone = true
 				gone = gone or n.position.z > pz + 10.0
@@ -5810,7 +5841,7 @@ func _update_sky_things(dt: float, pz: float) -> void:
 					d["roar"] = true
 					_say("UFO!")
 					a_hits.append([0.0, 4.0])
-					Input.vibrate_handheld(150)
+					_buzz(150)
 				gone = d.age > 9.0
 		if gone:
 			n.queue_free()
@@ -5890,7 +5921,7 @@ func _start_chute() -> void:
 	shake = 1.2
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.3, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 	_rift_remove()
 	for d in things:
 		if is_instance_valid(d.n):
@@ -5945,7 +5976,7 @@ func _update_chute(dt: float) -> void:
 		sky_end = _pick_sky_end()
 		_say("TOUCHDOWN")
 		a_hits.append([0.0, 2.5])
-		Input.vibrate_handheld(150)
+		_buzz(150)
 	if landed:
 		landed_t += dt
 		var lt := landed_t
@@ -5991,7 +6022,7 @@ func _volcano_erupt(dt: float, lt: float) -> void:
 		a_thumps.append([0.0, 2.2, 0.0])
 		a_thumps.append([0.25, 2.0, 0.0])
 		a_thumps.append([0.6, 1.6, 0.0])
-		Input.vibrate_handheld(1200)
+		_buzz(1200)
 		_say("ERUPTION!")
 		for k in 10:
 			_burst(Vector3(randf_range(-80, 80), 420.0, volc_z + randf_range(-80, 80)), 12, Color8(255, 140, 40))
@@ -6017,7 +6048,7 @@ func _volcano_erupt(dt: float, lt: float) -> void:
 		if te > 2.0 and te - dt <= 2.0:
 			shake = 2.2
 			a_thumps.append([0.0, 1.8, 0.0])
-			Input.vibrate_handheld(400)
+			_buzz(400)
 		# lava fountains
 		for k in volc_jets.size():
 			var jm: MeshInstance3D = volc_jets[k]
@@ -6206,7 +6237,7 @@ var warp_mesh: MeshInstance3D = null # the tunnel you fall down (a sphere riding
 var warp_mat: ShaderMaterial = null
 
 func _arm_rift() -> void:
-	var args := OS.get_cmdline_user_args()
+	var args := _args()
 	# test builds (debug exports, like the ones on GitHub) open it every skydive so it can be
 	# checked; release builds keep it a rare, random event
 	rift_armed = tour < 0 and ("--rift" in args or OS.is_debug_build() or randf() < RIFT_CHANCE)
@@ -6237,7 +6268,7 @@ func _open_rift() -> void:
 	rift_ufo = false
 	a_thumps.append([0.0, 1.4, 0.0])
 	a_hits.append([0.0, 3.0])
-	Input.vibrate_handheld(150)
+	_buzz(150)
 
 func _rift_remove() -> void:
 	if rift != null and is_instance_valid(rift):
@@ -6281,7 +6312,7 @@ func _update_rift(dt: float, speed: float) -> void:
 		if g > 0.35 and g - dt * speed / BH_PULL <= 0.35:
 			_say("IT'S PULLING YOU IN!")
 			cap_t = 2.0
-			Input.vibrate_handheld(120)
+			_buzz(120)
 	if rift_closing < 0.0 and -dist <= rift_z:
 		if absf(px - rift_x) < RIFT_HW and absf(ly - rift_h) < RIFT_HH:
 			_enter_rift()
@@ -6323,7 +6354,7 @@ func _enter_rift() -> void:
 	cap_t = 2.0
 	a_hits.append([0.0, 5.0])
 	a_thumps.append([0.0, 1.6, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 
 # white-out through the rip, then deep space fades up around you (and your buddy)
 func _update_riftfall(dt: float) -> void:
@@ -6351,7 +6382,7 @@ func _start_bhfall() -> void:
 	cap_t = 1.6
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.6, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 	for d in things:
 		if is_instance_valid(d.n):
 			d.n.queue_free()
@@ -6400,7 +6431,7 @@ func _update_bhfall(dt: float) -> void:
 		# rumbling harder and faster the deeper you go
 		if int(jt * (3.0 + 9.0 * k)) != int((jt - dt) * (3.0 + 9.0 * k)):
 			a_thumps.append([0.0, 0.5 + 1.0 * k, 0.0])
-			Input.vibrate_handheld(int(30 + 90 * k))
+			_buzz(int(30 + 90 * k))
 		if jt > 1.2 and jt - dt <= 1.2:
 			_say("SPAGHETTIFICATION!")
 			cap_t = 1.6
@@ -6476,7 +6507,7 @@ func _space_return() -> void:
 	cap_t = 3.0
 	a_hits.append([0.0, 6.0])
 	a_thumps.append([0.0, 2.0, 0.0])
-	Input.vibrate_handheld(400)
+	_buzz(400)
 	# the dirt bike comes next: you land and ride
 	if run_left.has("bike"):
 		run_left.erase("bike")
@@ -6509,7 +6540,7 @@ func _update_return(dt: float) -> void:
 		flash = maxf(flash, 0.35)
 		shake = maxf(shake, 0.6)
 		a_thumps.append([0.0, 1.3, 0.0])
-		Input.vibrate_handheld(120)
+		_buzz(120)
 		if int(ret_t / period) == 1:
 			_say("THE RIFT IS ERUPTING!")
 			cap_t = 2.5
@@ -6871,7 +6902,7 @@ func _update_space(dt: float) -> void:
 		_say("IT'S PULLING YOU IN!")
 		cap_t = 2.5
 		a_thumps.append([0.0, 1.2, 0.0])
-		Input.vibrate_handheld(200)
+		_buzz(200)
 	var g := bh_grip()
 	if g > 0.0:
 		shake = maxf(shake, 0.2 + 0.7 * g)
@@ -7549,18 +7580,14 @@ func _update_bike(dt: float) -> void:
 		a_hits.append([0.0, 1.5])
 	if bike_from_land and bike_t > 3.2 and bike_t - dt <= 3.2:
 		a_thumps.append([0.0, 1.0, 0.0])
-		Input.vibrate_handheld(80)
+		_buzz(80)
 	# steering and throttle (down brakes)
-	var dir := 0.0
-	if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A):
-		dir -= 1.0
-	if _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D):
-		dir += 1.0
+	var dir := _steer()
 	if test_autorift and geo_mouth != null:
 		dir = clampf((geo_side * GEO_OFF - bpx) * 0.8, -1.0, 1.0)
 	if test_autorift and bf_gate != null:
 		dir = clampf((bf_side * CAR_HW - bpx) * 0.8, -1.0, 1.0)
-	var braking: bool = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
+	var braking: bool = _h("d")
 	var top: float = (28.0 if car_mode else BIKE_TOP) * DIFF_SPEED[difficulty] * (0.55 if braking else 1.0)
 	if not going:
 		top = 0.0
@@ -7686,7 +7713,7 @@ func _bike_end_start(quiet: bool = false) -> void:
 		shake = 2.0
 		a_hits.append([0.0, 6.0])
 		a_thumps.append([0.0, 1.8, 0.0])
-		Input.vibrate_handheld(600)
+		_buzz(600)
 		_say("WHOA!")
 	# the red car, parked at the side of the trail up ahead, keys in
 	be_kt = bt + 28.0
@@ -7745,7 +7772,7 @@ func _update_bike_end(dt: float) -> void:
 			shake = 1.8
 			a_hits.append([0.0, 7.0])
 			a_thumps.append([0.0, 2.0, 0.0])
-			Input.vibrate_handheld(500)
+			_buzz(500)
 			_say("NO!")
 			cap_t = 1.6
 			var pool := Node3D.new()
@@ -7780,7 +7807,7 @@ func _update_bike_end(dt: float) -> void:
 			shake = 1.4
 			a_thumps.append([0.0, 1.4, 0.0])
 			_burst(be_land, 10, Color8(150, 120, 90))
-			Input.vibrate_handheld(300)
+			_buzz(300)
 	elif e < 2.0:
 		# flat on your back, staring at the ash in the sky
 		var k := (e - 1.0) / 1.0
@@ -7888,7 +7915,7 @@ func _update_bike_end(dt: float) -> void:
 				a_hits.append([0.0, 10.0])
 				a_thumps.append([0.0, 2.4, 0.0])
 				a_thumps.append([0.3, 2.0, 0.0])
-				Input.vibrate_handheld(1200)
+				_buzz(1200)
 		# a moment later you've got the wheel
 		if e > 13.2 and be_said == 5:
 			be_said = 6
@@ -8141,7 +8168,7 @@ func _bike_cloud_update(d: Dictionary, dt: float) -> void:
 			shake = maxf(shake, clampf(1.6 - near / 90.0, 0.4, 1.4))
 			a_hits.append([0.0, 5.0])
 			a_thumps.append([0.0, 1.6, 0.0])
-			Input.vibrate_handheld(300)
+			_buzz(300)
 	var warn: MeshInstance3D = d.warn
 	if warn.visible:
 		var pul: float = 0.25 + 0.25 * absf(sin(bike_t * (6.0 + 10.0 * d.roll)))
@@ -8813,7 +8840,7 @@ func _update_coast(dt: float) -> void:
 				cup.rotation.z = randf_range(-1, 1) * amp * 6.0
 				if fmod(s, 0.4) < dt:
 					a_thumps.append([0.0, 0.4, 0.0])
-					Input.vibrate_handheld(40)
+					_buzz(40)
 			# the groan from below: the road splits, dust off the cliffs, a wall of debris
 			if s > 16.6:
 				if co_crack == null:
@@ -8829,7 +8856,7 @@ func _update_coast(dt: float) -> void:
 					wm.scale = Vector3.ONE * w[2] * (0.5 + 0.7 * q)
 				if fmod(s, 0.3) < dt:
 					a_thumps.append([0.0, 1.4, 0.0])
-					Input.vibrate_handheld(120)
+					_buzz(120)
 					_burst(CO_C + Vector3(randf_range(18.0, 40.0), randf_range(4.0, 20.0), co_z + randf_range(30.0, 200.0)), 18, Color8(170, 150, 120))
 				if s > 17.2 and co_said == 2:
 					co_said = 3
@@ -8881,7 +8908,7 @@ func _coast_quake() -> void:
 	flash = maxf(flash, 0.4)
 	a_hits.append([0.0, 6.0])
 	a_thumps.append([0.0, 2.2, 0.0])
-	Input.vibrate_handheld(600)
+	_buzz(600)
 	# the wall of debris rising ahead, swallowing the sun
 	for k in (8 if lite else 14):
 		var wm := _mi(_soft_ball(Color(0.45, 0.37, 0.3, 0.95)), Vector3(randf_range(-700.0, 300.0), -120.0, co_z + randf_range(380.0, 700.0)), _nofog(Color(0.42, 0.34, 0.28, 0.96) if k % 2 else Color(0.32, 0.27, 0.24, 0.96)), co_set, false)
@@ -9426,14 +9453,14 @@ func _void_scene(dt: float, v: float) -> void:
 		shake = 1.2
 		a_hits.append([0.0, 8.0])
 		a_thumps.append([0.0, 3.0, 0.0])
-		Input.vibrate_handheld(1200)
+		_buzz(1200)
 	shake = maxf(shake - dt * 0.4, 0.0)
 	if v > 14.2:
 		black_rect.color = Color(0, 0, 0, clampf((v - 14.2) / 0.8, 0.0, 1.0))
 	if v > 15.4:
 		_bike_cleanup()
 		retry_level = "quake"
-		_show_menu("TO BE CONTINUED...", "You jumped in after them.\nNow race to save your family.", "PLAY AGAIN")
+		_finish_run("TO BE CONTINUED...", "You jumped in after them.\nNow race to save your family.", true, {"key": "car"})
 		black_rect.color = Color(0, 0, 0, 1)
 
 # you didn't pick a way: the car stops, you get out, and the asteroid that ends the world
@@ -9529,7 +9556,7 @@ func _update_doom(dt: float) -> void:
 			cap_t = 2.4
 		if fmod(t, 0.5) < dt:
 			a_thumps.append([0.0, 0.5 + u, 0.0])
-			Input.vibrate_handheld(int(60 + 200 * u))
+			_buzz(int(60 + 200 * u))
 	# impact: the sky turns to fire, then everything goes white
 	if t > 10.4:
 		if doom_blast == null:
@@ -9541,7 +9568,7 @@ func _update_doom(dt: float) -> void:
 			_mi(_soft_ball(Color(1.0, 0.45, 0.1, 0.7)), Vector3.ZERO, _nofog(Color(1.0, 0.45, 0.1, 0.7)), doom_blast, false).scale = Vector3.ONE * 1.5
 			a_hits.append([0.0, 9.0])
 			a_thumps.append([0.0, 3.0, 0.0])
-			Input.vibrate_handheld(1500)
+			_buzz(1500)
 			flash = 2.0
 			shake = 2.5
 		var g: float = 1.0 - exp(-(t - 10.4) * 2.2)
@@ -9631,7 +9658,7 @@ func _doom_space(dt: float, s: float) -> void:
 			shake = 1.5
 			a_hits.append([0.0, 10.0])
 			a_thumps.append([0.0, 3.0, 0.0])
-			Input.vibrate_handheld(1500)
+			_buzz(1500)
 			var core := _mi(_soft_ball(Color(1.0, 0.85, 0.5)), E, _nofog(Color(1.0, 0.9, 0.65, 1.0)), doom_space, false)
 			var halo := _mi(_soft_ball(Color(1.0, 0.4, 0.1, 0.6)), E, _nofog(Color(1.0, 0.4, 0.12, 0.6)), doom_space, false)
 			var tor := TorusMesh.new()
@@ -9686,7 +9713,7 @@ func _doom_space(dt: float, s: float) -> void:
 		_doom_cleanup()
 		_bike_cleanup()
 		retry_level = "quake"
-		_show_menu("THE END", "You didn't choose.\nNo one survived.", "PLAY AGAIN")
+		_finish_run("THE END", "You didn't choose.\nNo one survived.", true, {"key": "car"})
 		black_rect.color = Color(0, 0, 0, 1)
 
 func _doom_cleanup() -> void:
@@ -9899,7 +9926,7 @@ func _update_carturn(dt: float) -> void:
 		a_hits.append([0.0, 2.0])
 		a_thumps.append([0.0, 0.8, 0.0])
 		shake = maxf(shake, 0.4)
-		Input.vibrate_handheld(200)
+		_buzz(200)
 	if ct_s < lb:
 		var u: float = ct_s / lb
 		pos = ct_p0 * (1.0 - u) * (1.0 - u) + corner * 2.0 * (1.0 - u) * u + p2 * u * u
@@ -9936,7 +9963,7 @@ func _update_carturn(dt: float) -> void:
 			shake = maxf(shake, 0.3 + 0.9 * clampf((c_done - 2.8) / 1.6, 0.0, 1.0))
 			if fmod(c_done, 0.3) < dt:
 				a_thumps.append([0.0, 0.9, 0.0])
-				Input.vibrate_handheld(80)
+				_buzz(80)
 		if c_done > 3.4 and c_done - dt <= 3.4:
 			_say("EARTHQUAKE!")
 			cap_t = 1.6
@@ -10059,7 +10086,7 @@ func _home_scene(dt: float) -> void:
 			flash = 1.2
 			a_hits.append([0.0, 6.0])
 			a_thumps.append([0.0, 1.8, 0.0])
-			Input.vibrate_handheld(400)
+			_buzz(400)
 		hs_rift.scale = Vector3.ONE * 815.0 * _smooth(clampf((t - 4.6) / 2.4, 0.0, 1.0))
 		# always face the camera, with the disc kept level
 		var to_cam: Vector3 = cam.global_position - hs_rift.global_position
@@ -10106,7 +10133,7 @@ func _home_scene(dt: float) -> void:
 			cap_t = 2.2
 			a_hits.append([0.0, 6.0])
 			a_thumps.append([0.0, 2.0, 0.0])
-			Input.vibrate_handheld(600)
+			_buzz(600)
 		# one of its face tentacles snakes down, wraps up your family and lifts them away
 		var fam_c: Vector3 = hs_house0 + (hs_house0 - mbase).normalized() * 11.5
 		fam_c.y = hs_house0.y
@@ -10126,7 +10153,7 @@ func _home_scene(dt: float) -> void:
 				cap_t = 2.4
 				shake = 1.4
 				a_hits.append([0.0, 4.0])
-				Input.vibrate_handheld(500)
+				_buzz(500)
 		hs_hand.global_position = hp2
 		_chain(hs_grab, root, root.lerp(hp2, 0.35) + Vector3(0, -30.0, 0), hp2 + Vector3(0, 30.0, 0), hp2, 1.0)
 		if t > 9.2 and t < 11.0:
@@ -10139,7 +10166,7 @@ func _home_scene(dt: float) -> void:
 			shake = 1.6
 			a_hits.append([0.0, 7.0])
 			a_thumps.append([0.0, 2.0, 0.0])
-			Input.vibrate_handheld(700)
+			_buzz(700)
 			_say("THE HOUSE!")
 			cap_t = 1.8
 		var g: float = _smooth(clampf((t - 11.2) / 1.2, 0.0, 1.0))
@@ -10198,7 +10225,7 @@ func _home_scene(dt: float) -> void:
 			if hs_said < 6:
 				hs_said = 6
 				a_hits.append([0.0, 5.0])
-				Input.vibrate_handheld(300)
+				_buzz(300)
 	# you, small in the foreground, holding up a red flare against it
 	if t > 1.8 and t < 15.0:
 		if hs_me == null:
@@ -10627,7 +10654,7 @@ var geo_said := 0
 var geo_mats: Array = []        # [deep purple, lavender, quartz] crystal materials
 
 func _arm_geode() -> void:
-	var args := OS.get_cmdline_user_args()
+	var args := _args()
 	geo_armed = tour_force == "geode" or (tour < 0 and ("--geode" in args or "--ingeode" in args or OS.is_debug_build() or randf() < GEO_CHANCE))
 	geo_at = 60.0 if ("--geode" in args or "--ingeode" in args or tour_force == "geode") else randf_range(0.25, 0.45) * BIKE_LEN
 	geo_rise = -1.0
@@ -10701,7 +10728,7 @@ func _geo_mouth_spawn() -> void:
 	geo_rise = 0.0
 	a_thumps.append([0.0, 1.6, 0.0])
 	shake = maxf(shake, 1.0)
-	Input.vibrate_handheld(300)
+	_buzz(300)
 
 # a "cathedral" geode standing on end: a tall pointed arch, cut flat on the side facing you (-z).
 # From the edge in: a rough dark grey-green rind, a thin blue-grey agate band, a thick band of
@@ -10824,7 +10851,7 @@ func _geo_mouth_update(dt: float) -> void:
 		if geo_armed and bt >= geo_at:
 			geo_armed = false
 			_geo_mouth_spawn()
-			if "--ingeode" in OS.get_cmdline_user_args():
+			if "--ingeode" in _args():
 				_geo_enter()
 		return
 	if geo_rise >= 0.0:
@@ -10859,7 +10886,7 @@ func _geo_enter() -> void:
 	_say("INTO THE GEODE!")
 	cap_t = 1.6
 	a_thumps.append([0.0, 1.2, 0.0])
-	Input.vibrate_handheld(200)
+	_buzz(200)
 
 # the fade: to black, swap worlds, fade up (in), or to white, swap back, fade down (out)
 func _geo_fade_update(dt: float) -> void:
@@ -11251,7 +11278,7 @@ func _geo_things(dt: float, d: Dictionary) -> bool:
 
 func _geo_update(dt: float) -> void:
 	# hold DOWN to crouch low over the bars (it also brakes a little)
-	var ducking: bool = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
+	var ducking: bool = _h("d")
 	bike_duck = move_toward(bike_duck, 1.0 if ducking else 0.0, dt * 6.0)
 	if geo_lamp != null:
 		geo_lamp.global_position = bike.global_position + Vector3(0, 4.0, 0)
@@ -11264,7 +11291,7 @@ func _geo_update(dt: float) -> void:
 		geo_fade = 0.0
 		geo_fade_in = false
 		a_hits.append([0.0, 4.0])
-		Input.vibrate_handheld(200)
+		_buzz(200)
 
 func _geo_atmosphere() -> void:
 	var fc := Color8(40, 20, 64)
@@ -11305,7 +11332,7 @@ var bf_next := 0.0
 var bf_said := 0
 
 func _arm_bigfoot() -> void:
-	var args := OS.get_cmdline_user_args()
+	var args := _args()
 	var test := "--bigfoot" in args or "--inbigfoot" in args or tour_force == "bigfoot"
 	bf_armed = test or (tour < 0 and (OS.is_debug_build() or randf() < BF_CHANCE))
 	bf_at = bt + (40.0 if test else randf_range(200.0, 500.0))
@@ -11424,7 +11451,7 @@ func _bf_gate_update(dt: float) -> void:
 		if bf_armed and bt >= bf_at:
 			bf_armed = false
 			_bf_gate_spawn()
-			if "--inbigfoot" in OS.get_cmdline_user_args():
+			if "--inbigfoot" in _args():
 				_bf_enter()
 		return
 	bf_up += dt
@@ -11698,7 +11725,7 @@ func _bf_things(dt: float, d: Dictionary) -> void:
 				_say(["BIGFOOT!", "HE'S COMING FOR YOU!", "LOOK OUT!"][randi() % 3])
 				cap_t = 1.5
 				a_thumps.append([0.0, 1.4, 0.0])
-				Input.vibrate_handheld(200)
+				_buzz(200)
 			if d.go:
 				d.ph += dt * 9.0
 				d.off -= d.side * d.v * dt
@@ -12248,7 +12275,7 @@ func _start_rainbow() -> void:
 	flash = 1.0
 	a_hits.append([0.0, 4.0])
 	a_thumps.append([0.0, 1.4, 0.0])
-	Input.vibrate_handheld(300)
+	_buzz(300)
 
 func _update_rainbow(dt: float) -> void:
 	rb_t += dt
@@ -12325,7 +12352,7 @@ func _update_rainbow(dt: float) -> void:
 				cap_t = sy[2]
 				if sy[0] == 8.0:
 					a_thumps.append([0.0, 1.6, 0.0])
-					Input.vibrate_handheld(400)
+					_buzz(400)
 		# then it moves: tentacles uncoil from its face, reach across the dark, wrap round the
 		# house, and drag it - your family and all - back into the black hole
 		var cth: Node3D = rb_world.get_node("cthulhu")
@@ -12392,7 +12419,7 @@ func _update_rainbow(dt: float) -> void:
 				_say(sy[1])
 				cap_t = sy[2]
 				a_thumps.append([0.0, 1.8, 0.0])
-				Input.vibrate_handheld(500)
+				_buzz(500)
 		if e >= 16.9 and e - dt < 16.9:
 			flash = 1.0
 			a_hits.append([0.0, 6.0])
@@ -12407,7 +12434,7 @@ func _update_rainbow(dt: float) -> void:
 			_say("THE BLACK HOLE IS PULLING HIM IN TOO!")
 			cap_t = 2.6
 			a_thumps.append([0.0, 1.8, 0.0])
-			Input.vibrate_handheld(400)
+			_buzz(400)
 		if e > 17.0 and e < 20.5:
 			shake = maxf(shake, 0.5)
 		# the camera follows the house in, then him
@@ -12483,7 +12510,7 @@ func _rb_rlyeh_scene(dt: float, v: float) -> void:
 			cap_t = sy[2]
 			if sy[0] == 8.0:
 				a_thumps.append([0.0, 1.8, 0.0])
-				Input.vibrate_handheld(400)
+				_buzz(400)
 	# fade out, and then...
 	if v > 14.0:
 		black_rect.color = Color(0, 0, 0, clampf((v - 14.0) / 1.2, 0.0, 1.0))
@@ -12521,7 +12548,7 @@ func _rainbow_end() -> void:
 	if tour >= 0:
 		_tour_next()
 		return
-	_show_menu("TO BE CONTINUED...", "You found every secret: the alternate ending.", "AGAIN")
+	_finish_run("TO BE CONTINUED...", "You found every secret: the alternate ending.", true, {"key": "car"})
 
 func _rainbow_atmosphere() -> void:
 	if rb_rl:
@@ -12566,15 +12593,15 @@ func _carrun_tail(dt: float) -> void:
 	# once asked, remember the last way you steered; where the car happens to sit on the
 	# road doesn't count, so leaving the controls alone really is "do nothing"
 	if c_asked and c_turn == 0:
-		var args0: PackedStringArray = OS.get_cmdline_user_args()
-		if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A) or "--goleft" in args0:
+		var args0: PackedStringArray = _args()
+		if _h("l") or _steer() < -0.6 or "--goleft" in args0:
 			c_pick = -1
-		elif _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D) or "--goright" in args0:
+		elif _h("r") or _steer() > 0.6 or "--goright" in args0:
 			c_pick = 1
-		elif _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S):
+		elif _h("d"):
 			c_pick = 2     # down: do nothing and yield
 	if bt >= car_end and c_turn == 0:
-		var args: PackedStringArray = OS.get_cmdline_user_args()
+		var args: PackedStringArray = _args()
 		c_turn = c_pick if c_pick != 0 else 2
 		if "--stay" in args:
 			c_turn = 2
@@ -13018,7 +13045,7 @@ func _bike_things(dt: float) -> void:
 						bspeed *= 0.6
 						shake = maxf(shake, 0.9)
 						a_thumps.append([0.0, 1.0, 0.0])
-						Input.vibrate_handheld(150)
+						_buzz(150)
 						_burst(_bike_pos(bpx, bt, bpy + 0.5), 12, Color8(255, 140, 40))
 					else:
 						_bike_crash("Your wheel dropped into a lava crack.")
@@ -13082,7 +13109,7 @@ func _bike_things(dt: float) -> void:
 				n.position.y = _bike_h(d.off, d.t0) + 1.2 + 0.15 * sin(bike_t * 3.0)
 				if absf(bt - d.t0) < 1.2 and absf(bpx - d.off) < 1.4:
 					health = min(health + 1, max_hp())
-					Input.vibrate_handheld(40)
+					_buzz(40)
 					a_thumps.append([0.0, 0.6, 0.0])
 					_say("+1 HEART")
 					cap_t = 1.2
@@ -13143,7 +13170,7 @@ func _bike_things(dt: float) -> void:
 					shake = max(shake, clampf(1.4 - near / 40.0, 0.2, 1.4))
 					a_hits.append([0.0, 3.0])
 					a_thumps.append([0.0, 1.3, 0.0])
-					Input.vibrate_handheld(150)
+					_buzz(150)
 					if near < 4.5:
 						_bike_crash("A lava bomb landed on you.")
 					mk.queue_free()
@@ -13239,7 +13266,7 @@ var end_splash_top: Node3D = null
 func _pick_sky_end() -> String:
 	if tour >= 0:
 		return "volcano"
-	var args := OS.get_cmdline_user_args()
+	var args := _args()
 	for f in ["quake", "tsunami"]:
 		if "--end" + f in args:
 			run_left.erase(f)
@@ -13281,7 +13308,7 @@ func _end_quake(dt: float, lt: float) -> void:
 		a_hits.append([0.0, 5.0])
 		a_thumps.append([0.0, 2.0, 0.0])
 		a_thumps.append([0.4, 1.6, 0.0])
-		Input.vibrate_handheld(900)
+		_buzz(900)
 		# landslides: dust pours down both valley walls
 		var dust_c := Color(0.5, 0.44, 0.37, 0.9)
 		for k in (8 if lite else 14):
@@ -13323,7 +13350,7 @@ func _end_quake(dt: float, lt: float) -> void:
 		if te > 2.0 and te - dt <= 2.0:
 			shake = 2.0
 			a_thumps.append([0.0, 1.8, 0.0])
-			Input.vibrate_handheld(400)
+			_buzz(400)
 		for sl in end_slides:
 			var n: Node3D = sl[0]
 			var ts: float = max(0.0, te - sl[2])
@@ -13386,7 +13413,7 @@ func _end_tsunami(dt: float, lt: float) -> void:
 		flash = 1.2
 		_say("IT HIT THE OCEAN")
 		a_thumps.append([0.8, 2.0, 0.0])
-		Input.vibrate_handheld(300)
+		_buzz(300)
 		var sp := _end_node(impact)
 		var col := CylinderMesh.new()
 		col.top_radius = 0.6
@@ -13433,7 +13460,7 @@ func _end_tsunami(dt: float, lt: float) -> void:
 		if tw > 1.2 and tw - dt <= 1.2:
 			_say("TSUNAMI!")
 			a_hits.append([0.0, 4.0])
-			Input.vibrate_handheld(500)
+			_buzz(500)
 		if tw > 6.4:
 			_go_next()
 var volc_z := 0.0
@@ -13519,7 +13546,7 @@ func _update_bombs(dt: float) -> void:
 			if near < 220.0:
 				shake = max(shake, 1.6 - near / 220.0)
 				a_thumps.append([0.0, 1.4 - near / 300.0, 0.0])
-				Input.vibrate_handheld(120)
+				_buzz(120)
 			# it keeps burning where it lands for a moment
 			n.get_child(2).emitting = false
 			get_tree().create_timer(1.6).timeout.connect(n.queue_free)
@@ -13819,8 +13846,8 @@ func _tour_clean() -> void:
 	_rb_rl_clear()
 	tour_clock = 0.0
 	tour_force = ""
-	test_autorift = OS.is_debug_build() and "--autorift" in OS.get_cmdline_user_args()
-	test_god = tour >= 6 or (OS.is_debug_build() and "--god" in OS.get_cmdline_user_args())
+	test_autorift = _dev_ok() and "--autorift" in _args()
+	test_god = tour >= 6 or ((_dev_ok() and "--god" in _args() or bool(Engine.get_meta("dev_god", false))))
 	_rift_remove()
 	_space_teardown()
 	_return_teardown()
@@ -13885,6 +13912,7 @@ func _build_audio() -> void:
 	gen.buffer_length = 0.12
 	audio = AudioStreamPlayer.new()
 	audio.stream = gen
+	audio.process_mode = Node.PROCESS_MODE_PAUSABLE
 	add_child(audio)
 	audio.play()
 	playback = audio.get_stream_playback()
@@ -13944,7 +13972,7 @@ func _update_audio(dt: float) -> void:
 			a_thumps.append([-0.17, v * 0.65, 0.0])
 			beat = 1.0
 			if danger > 0.5 or health == 1:
-				Input.vibrate_handheld(35, 0.6)
+				_buzz(35, 0.6)
 	beat = max(0.0, beat - dt * 4.0)
 
 	var n := playback.get_frames_available()
@@ -14022,6 +14050,7 @@ func _layout_ui() -> void:
 			if s_rect.has_area():
 				safe = s_rect
 	_fit_ui(safe)
+	_fit_title()
 
 # Place ui_root over `safe` (canvas units).
 func _fit_ui(safe: Rect2) -> void:
@@ -14031,6 +14060,11 @@ func _fit_ui(safe: Rect2) -> void:
 	ui_root.position = safe.position
 	ui_root.scale = Vector2(k, k)
 	ui_root.size = safe.size / k
+	if ov_root != null:
+		var w := minf(ui_root.size.x, OV_MAX_W)
+		ov_root.scale = ui_root.scale
+		ov_root.size = Vector2(w, ui_root.size.y)
+		ov_root.position = ui_root.position + Vector2((ui_root.size.x - w) * 0.5 * k, 0.0)
 
 func _arrow_tex(dir: Vector2) -> ImageTexture:
 	var n := 112
@@ -14126,7 +14160,7 @@ void fragment() {
 	cap_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	cap_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	cap_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	cap_label.add_theme_font_size_override("font_size", 92)
+	_ts(cap_label, 92)
 	cap_label.add_theme_color_override("font_color", Color8(246, 233, 210))
 	cap_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.6))
 	cap_label.add_theme_constant_override("shadow_offset_y", 4)
@@ -14153,21 +14187,16 @@ void fragment() {
 		h.modulate = Color(0.94, 0.35, 0.24)
 		hp_box.add_child(h)
 		hearts.append([glow, h])
-	pct_label = Label.new()
-	pct_label.position = Vector2(30, 100)
-	pct_label.add_theme_font_size_override("font_size", 40)
-	pct_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.9))
-	pct_label.add_theme_color_override("font_shadow_color", Color(0, 0, 0, 0.6))
-	root.add_child(pct_label)
+	_build_progress(root)
 
 	# FPS readout at the top centre (top-right is the SKIP button), for checking phone
 	# performance in test builds
-	if OS.is_debug_build():
+	if true:
 		fps_label = Label.new()
 		fps_label.set_anchors_preset(Control.PRESET_CENTER_TOP)
 		fps_label.offset_left = -200
 		fps_label.offset_right = 200
-		fps_label.offset_top = 24
+		fps_label.offset_top = 150
 		fps_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 		fps_label.add_theme_font_size_override("font_size", 36)
 		fps_label.add_theme_color_override("font_color", Color(0.6, 1.0, 0.6, 0.9))
@@ -14188,6 +14217,7 @@ void fragment() {
 		b.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.9))
 		b.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
 		b.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 0.9))
+		_hud_style(b)
 		root.add_child(b)
 		move_btns.append(b)
 	bl.button_down.connect(func(): held["l"] = true)
@@ -14200,17 +14230,19 @@ void fragment() {
 	bu.button_down.connect(func(): held["u"] = true)
 	bu.button_up.connect(func(): held["u"] = false)
 
-	# look row
-	look_row = Control.new()
-	# full rect, so the LOOK buttons' centre anchor is the screen centre (not the top-left corner)
-	look_row.set_anchors_preset(Control.PRESET_FULL_RECT)
-	look_row.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	# look buttons: a small row just above jump, within reach of the same thumb
+	# (placed by _layout_move_btns, which mirrors it for left-handed play)
+	var lrow := HBoxContainer.new()
+	lrow.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	lrow.add_theme_constant_override("separation", 12)
+	lrow.visible = false
+	look_row = lrow
 	root.add_child(look_row)
 	# back to the main menu from anywhere in a run
-	home_btn = _btn("MENU", 1, 0, -200, 40, 170, 80)
-	home_btn.add_theme_font_size_override("font_size", 30)
+	home_btn = _btn("II", 1, 0, -200, 40, 170, 80)
+	home_btn.add_theme_font_size_override("font_size", 40)
 	home_btn.visible = false
-	home_btn.pressed.connect(_go_home)
+	home_btn.pressed.connect(_pause)
 	root.add_child(home_btn)
 	skip_btn = _btn("SKIP", 1, 0, -260, 40, 220, 100)
 	skip_btn.add_theme_font_size_override("font_size", 36)
@@ -14225,12 +14257,22 @@ void fragment() {
 		elif tour >= 0:
 			_tour_next())
 	root.add_child(skip_btn)
-	var ll := _btn("< LOOK", 0.5, 0, -480, 170, 300, 120)
-	var lb := _btn("BEHIND", 0.5, 0, -150, 170, 300, 120)
-	var lr := _btn("LOOK >", 0.5, 0, 180, 170, 300, 120)
+	var ll := _btn("", 0, 0, 0, 0, 0, 0)
+	var lb := _btn("BEHIND", 0, 0, 0, 0, 0, 0)
+	var lr := _btn("", 0, 0, 0, 0, 0, 0)
+	ll.icon = _arrow_tex(Vector2(-1, 0))
+	lr.icon = _arrow_tex(Vector2(1, 0))
 	for b in [ll, lb, lr]:
-		b.add_theme_font_size_override("font_size", 36)
+		b.add_theme_font_size_override("font_size", 32)
+		b.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		b.expand_icon = b != lb
+		b.custom_minimum_size = Vector2(110 if b != lb else 170, 110)
+		b.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.9))
+		b.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
+		b.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 0.9))
+		_hud_style(b)
 		look_row.add_child(b)
+	look_side = [ll, lr]
 	ll.button_down.connect(func(): look_dir = -1)
 	ll.button_up.connect(func(): look_dir = 0)
 	lb.button_down.connect(func(): look_dir = 2)
@@ -14251,26 +14293,28 @@ void fragment() {
 	dim.color = Color(0.04, 0.027, 0.02, 0.3)
 	menu_box.add_child(dim)
 	title_label = Label.new()
-	title_label.set_anchors_preset(Control.PRESET_FULL_RECT)
-	title_label.offset_top = -300
+	title_label.set_anchors_preset(Control.PRESET_HCENTER_WIDE)
+	title_label.offset_top = -720
+	title_label.offset_bottom = -500
 	title_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	title_label.add_theme_font_size_override("font_size", 110)
+	title_label.add_theme_font_size_override("font_size", 130)
 	title_label.add_theme_color_override("font_color", Color8(246, 233, 210))
 	title_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
 	title_label.add_theme_constant_override("outline_size", 22)
 	menu_box.add_child(title_label)
 	sub_label = Label.new()
-	sub_label.set_anchors_preset(Control.PRESET_FULL_RECT)
-	sub_label.offset_top = 80
+	sub_label.set_anchors_preset(Control.PRESET_HCENTER_WIDE)
+	sub_label.offset_top = -490
+	sub_label.offset_bottom = -330
 	sub_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	sub_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
-	sub_label.add_theme_font_size_override("font_size", 48)
+	_ts(sub_label, 48)
 	sub_label.add_theme_color_override("font_color", Color8(240, 222, 196))
 	sub_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
 	sub_label.add_theme_constant_override("outline_size", 14)
 	menu_box.add_child(sub_label)
-	play_btn = _btn("RUN", 0.5, 0.5, -250, 300, 500, 200)
+	play_btn = _btn("RUN", 0.5, 0.5, -260, 130, 520, 190)
 	play_btn.add_theme_font_size_override("font_size", 80)
 	var go := StyleBoxFlat.new()
 	go.bg_color = Color8(232, 120, 46)
@@ -14281,50 +14325,63 @@ void fragment() {
 	play_btn.add_theme_color_override("font_color", Color8(22, 12, 5))
 	play_btn.add_theme_color_override("font_hover_color", Color8(22, 12, 5))
 	play_btn.add_theme_color_override("font_pressed_color", Color8(22, 12, 5))
-	play_btn.pressed.connect(_start)
+	play_btn.pressed.connect(_on_run)
 	menu_box.add_child(play_btn)
-	style_btn = _btn("", 0.5, 0.5, -250, 540, 500, 110)
-	style_btn.add_theme_font_size_override("font_size", 40)
-	style_btn.text = {"cel": "Look: Cel shaded", "ps1": "Look: PS1 / N64", "pastel": "Look: Soft pastel", "retro": "Look: 90s retro"}.get(style, "Look: Cel shaded")
-	style_btn.pressed.connect(_toggle_style)
-	menu_box.add_child(style_btn)
-	detail_btn = _btn("", 0.5, 0.5, -250, 670, 500, 110)
-	detail_btn.add_theme_font_size_override("font_size", 40)
-	detail_btn.text = "Detail: Light" if lite else ("Detail: Ultra" if ultra else "Detail: Full")
-	detail_btn.pressed.connect(_toggle_detail)
-	menu_box.add_child(detail_btn)
-	level_btn = _btn("", 0.5, 0.5, -250, 800, 500, 110)
-	level_btn.add_theme_font_size_override("font_size", 40)
-	level_btn.pressed.connect(func():
-		retry_level = {"quake": "tsunami", "tsunami": "sky", "sky": "bike", "bike": "car", "car": "quake"}[retry_level]
-		_update_level_btn()
-		preview_dirty = true)
-	menu_box.add_child(level_btn)
-	diff_btn = _btn("", 0.5, 0.5, -280, -760, 560, 100)
-	diff_btn.add_theme_font_size_override("font_size", 34)
-	diff_btn.text = "Difficulty: " + DIFF_NAMES[difficulty]
-	diff_btn.pressed.connect(func():
-		difficulty = (difficulty + 1) % DIFF_NAMES.size()
-		diff_btn.text = "Difficulty: " + DIFF_NAMES[difficulty]
-		var cfg := ConfigFile.new()
-		cfg.load("user://style.cfg")
-		cfg.set_value("look", "difficulty", difficulty)
-		cfg.save("user://style.cfg"))
-	menu_box.add_child(diff_btn)
-	order_btn = _btn("", 0.5, 0.5, -280, -640, 560, 100)
-	order_btn.add_theme_font_size_override("font_size", 34)
-	order_btn.pressed.connect(func():
-		surprise = not surprise
-		_update_level_btn()
-		var cfg := ConfigFile.new()
-		cfg.load("user://style.cfg")
-		cfg.set_value("look", "surprise", surprise)
-		cfg.save("user://style.cfg"))
-	menu_box.add_child(order_btn)
-	tour_btn = _btn("Watch the animations", 0.5, 0.5, -250, -880, 500, 100)
-	tour_btn.add_theme_font_size_override("font_size", 40)
-	tour_btn.pressed.connect(_start_tour)
-	menu_box.add_child(tour_btn)
+	# level and difficulty pickers: < value >, tap the value to step forward too
+	level_btn = _picker(menu_box, 360, func(d: int): _cycle_level(d))
+	# your record on the level picked, just under it
+	level_info = Label.new()
+	level_info.anchor_left = 0.5
+	level_info.anchor_right = 0.5
+	level_info.anchor_top = 0.5
+	level_info.anchor_bottom = 0.5
+	level_info.offset_left = -300
+	level_info.offset_right = 300
+	level_info.offset_top = 478
+	level_info.offset_bottom = 528
+	level_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	level_info.add_theme_color_override("font_color", Color8(250, 190, 120))
+	level_info.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	level_info.add_theme_constant_override("outline_size", 8)
+	level_info.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(level_info, 32)
+	menu_box.add_child(level_info)
+	diff_btn = _picker(menu_box, 548, func(d: int):
+		difficulty = posmod(difficulty + d, DIFF_NAMES.size())
+		_save_settings()
+		_update_level_btn())
+	# settings: a gear in the top-right corner, where players look for it
+	settings_btn = _btn("", 1, 0, -150, 30, 120, 120)
+	settings_btn.icon = _gear_tex()
+	settings_btn.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	settings_btn.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.92))
+	settings_btn.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 1.0))
+	settings_btn.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
+	settings_btn.add_theme_color_override("icon_focus_color", Color(1.0, 0.94, 0.84, 1.0))
+	settings_btn.pressed.connect(func(): _open_settings("game"))
+	menu_box.add_child(settings_btn)
+	# records, the animations, the opening and the controls picker
+	extras_btn = _btn("Extras", 0.5, 0.5, -200, 700, 400, 100)
+	extras_btn.add_theme_font_size_override("font_size", 40)
+	extras_btn.pressed.connect(func(): _open_ov(extras_box))
+	menu_box.add_child(extras_btn)
+	dev_btn = _btn("DEV", 0, 0, 30, 40, 150, 80)
+	dev_btn.add_theme_font_size_override("font_size", 30)
+	dev_btn.pressed.connect(_open_dev)
+	menu_box.add_child(dev_btn)
+	build_label = Label.new()
+	build_label.set_anchors_preset(Control.PRESET_CENTER_BOTTOM)
+	build_label.offset_left = -200
+	build_label.offset_right = 200
+	build_label.offset_top = -90
+	build_label.offset_bottom = -36
+	build_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	build_label.add_theme_font_size_override("font_size", 28)
+	build_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.45))
+	build_label.text = "build %d" % GAME_BUILD
+	build_label.mouse_filter = Control.MOUSE_FILTER_STOP
+	build_label.gui_input.connect(_on_build_tap)
+	menu_box.add_child(build_label)
 	# shown in the tour button's place when a newer build is out (Android app only)
 	update_btn = _btn("Update available: download", 0.5, 0.5, -280, -880, 560, 100)
 	update_btn.add_theme_font_size_override("font_size", 36)
@@ -14352,7 +14409,7 @@ var update_url := ""
 
 func _check_update() -> void:
 	# test builds on a PC: --checkupdate runs the check, --buildas=N pretends to be build N
-	var args := OS.get_cmdline_user_args()
+	var args := _args()
 	var mine := GAME_BUILD
 	for a in args:
 		if OS.is_debug_build() and a.begins_with("--buildas="):
@@ -14377,14 +14434,16 @@ func _check_update() -> void:
 				update_url = str(a.get("browser_download_url", ""))
 		if update_url != "":
 			update_btn.text = "Update available (build %d): download" % int(tag.substr(6))
-			update_btn.visible = true
-			tour_btn.visible = false)
+			update_btn.visible = true)
 	req.request(UPDATE_API, PackedStringArray(["User-Agent: just-survive-game", "Accept: application/vnd.github+json"]))
 
 var home_btn: Button
 
 # quit the run and go back to the main menu, on the level you were playing
 func _go_home() -> void:
+	_unpause()
+	if Engine.has_meta("dev_flags"):
+		Engine.remove_meta("dev_flags")
 	if menu_box.visible:
 		return
 	if tour >= 0:
@@ -14406,8 +14465,11 @@ func _go_home() -> void:
 	_show_menu("JUST SURVIVE", LEVEL_SUBS[retry_level], "RUN")
 
 func _update_level_btn() -> void:
-	level_btn.text = {"quake": "Level: Valley collapse", "tsunami": "Level: Tsunami", "sky": "Level: Wingsuit skydive", "bike": "Level: Volcano escape", "car": "Level: The road home"}[retry_level]
-	order_btn.text = "Next level: Surprise me" if surprise else "Next level: In order"
+	level_btn.text = LEVEL_NAMES[retry_level]
+	if level_info != null:
+		level_info.text = _level_info_text(retry_level)
+	diff_btn.text = "Difficulty: " + DIFF_NAMES[difficulty]
+	dev_btn.visible = _dev_ok()
 	if title_label.text == "JUST SURVIVE":
 		sub_label.text = LEVEL_SUBS[retry_level]
 
@@ -14419,14 +14481,22 @@ func _show_menu(title: String, sub: String, btn: String) -> void:
 		loop_n = 0
 	title_label.text = title
 	sub_label.text = sub
+	_fit_title()
 	play_btn.text = btn
 	_update_level_btn()
 	menu_box.visible = true
 	preview_dirty = true
+	_focus_default.call_deferred()
 
 # ---------------------------------------------------------------- game flow
 func _start() -> void:
+	start_frame = Engine.get_process_frames()
 	black_rect.color.a = 0.0
+	run_clock = 0.0
+	cur_lvl = ""
+	tip_t = 0.0
+	if S.motion == "tilt" and S.tilt_auto:
+		_calibrate_tilt()
 	found = {}       # a new run: no secrets found yet
 	_reset_run(false)
 	_plan_run(retry_level)
@@ -14436,13 +14506,13 @@ func _start() -> void:
 		menu_box.visible = false
 		_begin_car()
 		flash = 1.0
-		Input.vibrate_handheld(60)
+		_buzz(60)
 		return
 	if retry_level == "bike":
 		menu_box.visible = false
 		_begin_bike(false)
 		flash = 1.0
-		Input.vibrate_handheld(60)
+		_buzz(60)
 		return
 	_bike_teardown()
 	_set_level(retry_level)
@@ -14459,10 +14529,12 @@ func _start() -> void:
 		_begin_cine()
 	else:
 		state = "play"
-	Input.vibrate_handheld(60)
+	_buzz(60)
 
 func _end(win: bool, why: String) -> void:
-	Input.vibrate_handheld(400)
+	_buzz(400)
+	# what you were on and how far you got, read before anything is torn down
+	var info := _run_info()
 	if win:
 		var how: String = {"quake": "You leapt off the cliff into the sea below.", "tsunami": "The seaplane carried you out of the flood.", "sky": "You landed at the foot of an erupting volcano."}[level]
 		if retry_level == "bike":
@@ -14476,13 +14548,15 @@ func _end(win: bool, why: String) -> void:
 			how = "You fell through a rip in space-time, and a black hole spat you back out over Earth."
 			space_won = false
 		retry_level = "quake"
-		_show_menu("YOU SURVIVED", how + "\nYou made it through every level.", "AGAIN")
+		_finish_run("YOU SURVIVED", how + "\nYou made it through every level.", true, info)
 	else:
 		retry_level = (("car" if retry_level == "car" else "bike") if bike_on else level)
 		_bike_teardown()
-		_show_menu("YOU DIDN'T MAKE IT", why, "TRY AGAIN")
+		_finish_run("YOU DIDN'T MAKE IT", why, false, info)
 
 func _jump() -> void:
+	if get_tree().paused:
+		return
 	if state == "bike":
 		_bike_hop()
 		return
@@ -14511,24 +14585,20 @@ func _hit(dmg: int, why: String) -> void:
 	chase -= 4.0
 	a_thumps.append([0.0, 1.4, 0.0])
 	a_hits.append([0.0, 3.0])
-	Input.vibrate_handheld(250)
+	_buzz(250)
 	if health <= 0:
 		_end(false, why)
 
 # ---------------------------------------------------------------- swipes
 # anywhere off the buttons: swipe left/right to steer, up to jump (climb in the sky,
 # paddle burst in the kayak), down to duck/dive. Swipe and keep your finger there to hold it.
-const SWIPE_MIN := 55.0
 var move_btns: Array = []
 var swipes := {}                 # touch index -> {"start": Vector2, "dir": ""}
 var sw_hold := {"l": false, "r": false, "u": false, "d": false}
 var sw_pulse := {"l": 0.0, "r": 0.0, "u": 0.0, "d": 0.0}
 
-func _h(k: String) -> bool:
-	return held[k] or sw_hold[k] or sw_pulse[k] > 0.0
-
 func _on_button(pos: Vector2) -> bool:
-	if menu_box.visible:
+	if menu_box.visible or _overlay_open():
 		return true
 	for b in move_btns:
 		if b.is_visible_in_tree() and b.get_global_rect().has_point(pos):
@@ -14543,7 +14613,7 @@ func _on_button(pos: Vector2) -> bool:
 	return false
 
 func _swipe_dir(d: Vector2) -> String:
-	if d.length() < SWIPE_MIN:
+	if d.length() < float(S.swipe_dist):
 		return ""
 	if absf(d.x) > absf(d.y):
 		return "r" if d.x > 0.0 else "l"
@@ -14588,6 +14658,12 @@ func _swipe_move(idx: int, pos: Vector2) -> void:
 		_swipe_set(idx, dir)
 
 func _input(e: InputEvent) -> void:
+	_note_input_kind(e)
+	if not S.swipe or get_tree().paused:
+		if swipes.size() > 0:
+			swipes.clear()
+			_swipe_refresh()
+		return
 	if e is InputEventScreenTouch:
 		_swipe_press(e.index, e.position, e.pressed)
 	elif e is InputEventScreenDrag:
@@ -14598,19 +14674,20 @@ func _input(e: InputEvent) -> void:
 		_swipe_move(99, e.position)
 
 # ---------------------------------------------------------------- loop
-func _unhandled_key_input(e: InputEvent) -> void:
-	if e is InputEventKey and e.pressed and not e.echo:
-		if e.keycode == KEY_UP or e.keycode == KEY_W or e.keycode == KEY_SPACE:
-			_jump()
 
 func _process(dt: float) -> void:
+	_update_tilt(dt)
+	_update_overlays(dt)
+	_update_orientation()
+	if get_tree().paused:
+		return
 	if tour >= 6 and TOUR_LEN.has(tour) and not menu_box.visible:
 		tour_clock += dt
 		if tour_clock > TOUR_LEN[tour]:
 			_tour_next()
 	# test builds: --shot=SECONDS:FILE.png saves a screenshot (several allowed), for checking visuals
 	if OS.is_debug_build() and not shots_done:
-		for a in OS.get_cmdline_user_args():
+		for a in _args():
 			if a.begins_with("--shot="):
 				var spec := a.get_slice("=", 1)
 				var at := float(spec.get_slice(":", 0))
@@ -14618,8 +14695,8 @@ func _process(dt: float) -> void:
 				if t_now >= at and not shots_taken.has(spec):
 					shots_taken[spec] = true
 					get_viewport().get_texture().get_image().save_png(spec.substr(spec.find(":") + 1))
-		shots_done = shots_taken.size() >= Array(OS.get_cmdline_user_args()).filter(func(x): return x.begins_with("--shot=")).size()
-	if fps_label:
+		shots_done = shots_taken.size() >= Array(_args()).filter(func(x): return x.begins_with("--shot=")).size()
+	if fps_label and fps_label.visible:
 		# FPS, the slowest frame in the last half second (catches stutters the average hides)
 		# and draw calls (each one is a separate object the GPU draws: the usual phone bottleneck)
 		fps_worst = maxf(fps_worst, dt)
@@ -14683,12 +14760,10 @@ func _process(dt: float) -> void:
 	elif state == "menu":
 		_update_menu_preview(dt)
 	skip_btn.visible = state in ["cine", "rescue", "skyintro"] or tour >= 0
-	home_btn.visible = not menu_box.visible
+	home_btn.visible = _in_run()
 	# top-right corner, or just under SKIP while that's showing
 	home_btn.offset_top = 160.0 if skip_btn.visible else 40.0
 	home_btn.offset_bottom = home_btn.offset_top + 80.0
-	for b in move_btns:
-		b.visible = not menu_box.visible
 	flash *= exp(-dt * 6.0)
 	flash_rect.color = Color(1, 1, 1, min(0.85, flash * 0.8))
 	cap_t -= dt
@@ -14708,19 +14783,13 @@ func _process(dt: float) -> void:
 		var full := i < health
 		hearts[i][1].modulate = Color(0.94, 0.35, 0.24, 1.0 if full else 0.25)
 		hearts[i][0].modulate = Color(1.0, 0.12, 0.05, (0.25 + 0.45 * beat) if full else 0.0)
-	if space and state == "play":
-		pct_label.text = "%d%%" % int(clamp(dist / SPACE_LEN, 0.0, 1.0) * 100.0)
-	elif level == "sky" and state in ["play", "chute"]:
-		pct_label.text = "ALT %d m" % int(max(0.0, sky_alt() if state == "play" else chute_alt))
-	else:
-		pct_label.text = "%d%%" % int(clamp(dist / LEVEL_LEN, 0.0, 1.0) * 100.0) if state == "play" else ""
-	look_row.visible = state == "play" and level != "sky"
 	_update_audio(dt)
 	vignette_mat.set_shader_parameter("amount", clamp(pow(1.0 - stamina, 2.0) * 0.9, 0.0, 1.0))
 	var low := 0.0
 	if state == "play":
 		low = 0.45 if health == 1 else (0.15 if health == 2 else 0.0)
 	vignette_mat.set_shader_parameter("red", clamp(low * (0.55 + 0.45 * beat) + hurt * 0.7, 0.0, 1.0))
+	_update_hud(dt)
 
 # fog thickens and warms through the phases, and tints red-brown as the collapse closes in
 # earthquake level: sunrise straight down the road, low and golden
@@ -14846,17 +14915,13 @@ func _update_play(dt: float) -> void:
 	var speed: float = (11.0 + 7.0 * p) * (0.7 + 0.3 * clamp(stamina * 3.0, 0.0, 1.0)) * DIFF_SPEED[difficulty]
 	if level == "tsunami":
 		boost = max(0.0, boost - dt)
-		brace = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
+		brace = _h("d")
 		speed = (10.0 + 6.0 * p) * (0.7 + 0.3 * clamp(stamina * 3.0, 0.0, 1.0)) * (1.45 if boost > 0.0 else 1.0) * (0.72 if brace else 1.0) * (1.0 - 0.5 * whirl_pull) * DIFF_SPEED[difficulty]
 	dist += speed * dt
 	run_ph += dt * speed * (0.45 if level == "tsunami" else 0.62 * (1.0 if py <= ground_h + 0.01 else 0.2))
 
 	# steering
-	var dir := 0.0
-	if _h("l") or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_A):
-		dir -= 1.0
-	if _h("r") or Input.is_key_pressed(KEY_RIGHT) or Input.is_key_pressed(KEY_D):
-		dir += 1.0
+	var dir := _steer()
 	var drift := tr_dir * tr_mag * 4.7 * tr_env
 	var lean: float = lean_dir * (1.0 + 1.0 * clamp((p - 0.7) / 0.3, 0.0, 1.0)) if climaxed else 0.0
 	var grip := (6.0 if py <= ground_h + 0.01 else 2.5) * (1.0 - 0.5 * tr_env)
@@ -14869,7 +14934,7 @@ func _update_play(dt: float) -> void:
 	if absf(px) > LANE_LIMIT:
 		px = clamp(px, -LANE_LIMIT, LANE_LIMIT)
 		vx = 0.0
-	var ducking : bool = _h("d") or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_S)
+	var ducking : bool = _h("d")
 	duck_t = 0.3 if ducking and py <= ground_h + 0.01 else max(duck_t - dt, 0.0)
 
 	# vertical (the kayak stays on the water)
@@ -14938,7 +15003,7 @@ func _update_play(dt: float) -> void:
 		buzz_t -= dt
 		if buzz_t <= 0.0:
 			buzz_t = 0.45 if intensity < 0.9 else 0.25
-			Input.vibrate_handheld(int(30 + 60 * intensity))
+			_buzz(int(30 + 60 * intensity))
 
 	else:
 		# the kayak rocks; thunder and the side waves do the shaking
@@ -15112,7 +15177,7 @@ func _update_things(dt: float) -> void:
 					shake = 1.2
 					a_hits.append([0.0, 5.0])
 					a_thumps.append([0.0, 1.6, 0.0])
-					Input.vibrate_handheld(220)
+					_buzz(220)
 					_burst(Vector3(d.x, 0.4, d.z), 16, TPAL[style].FOAM)
 					if Vector2(px - d.x, pz - d.z).length() < 1.7:   # inside the glowing warning ring
 						_hit(1, "Lightning struck the water beside you.")
@@ -15174,7 +15239,7 @@ func _update_things(dt: float) -> void:
 				n.position.y = 0.8 + sin(run_ph * 0.5) * 0.08
 				if abs(d.z - pz) < 1.2 and abs(d.x - px) < 1.2 and py < 1.8:
 					health = min(health + 1, max_hp())
-					Input.vibrate_handheld(40)
+					_buzz(40)
 					n.queue_free()
 					continue
 			"boulder":
@@ -15234,11 +15299,16 @@ func _update_camera(dt: float) -> void:
 	else:
 		cam.rotation.x = deg_to_rad(-5.0)
 	# gyro look (phone only): integrate yaw rate, drift back to centre
-	var g := Input.get_gyroscope()
-	gyro_yaw = lerp(gyro_yaw, 0.0, 0.6 * dt) + (-g.y) * dt
-	gyro_yaw = clamp(gyro_yaw, -1.6, 1.6)
+	if S.motion == "look":
+		var g := Input.get_gyroscope()
+		gyro_yaw = lerp(gyro_yaw, 0.0, 0.6 * dt) + (-g.y) * dt * float(S.gyro_sens)
+		gyro_yaw = clamp(gyro_yaw, -1.6, 1.6)
+	else:
+		gyro_yaw = 0.0
 	var target := 0.0
 	var l := look_dir
+	if l == 0:
+		l = _look_action()
 	if l == 0 and abs(gyro_yaw) > deg_to_rad(28.0):
 		l = -1 if gyro_yaw > 0 else 1
 	if state == "intro" and jt > 0.3 and jt < 2.6:
@@ -15304,3 +15374,2025 @@ func _update_camera(dt: float) -> void:
 			var b3: MeshInstance3D = pieces[k][0]
 			b3.position.x += (sin(tt * 0.5 + pieces[k][1]) * 0.6 + 0.3) * dt
 			b3.scale.x = b3.scale.z * (1.0 + 0.08 * sin(tt * 0.7 + pieces[k][1]))
+
+# ================================================================ settings, controls, pause, dev menu
+# Settings are saved in user://style.cfg: the look, detail, difficulty and next-level order in
+# [look] (as before), everything else in [settings]. All of it is built in code like the rest.
+const SETTINGS_FILE := "user://style.cfg"
+const SET_DEFAULTS := {
+	"volume": 1.0,
+	"haptics": true,
+	"haptic_strength": 1.0,
+	"shake": 1.0,
+	"flashes": 1.0,
+	"show_fps": false,
+	"text_size": 1.0,           # 1.0, 1.15 or 1.3
+	"auto_pause": true,
+	"resume_countdown": true,   # 3-2-1 before a run carries on after a pause
+	"buttons": "auto",          # on-screen buttons: auto (touch screens), show, hide
+	"button_opacity": 1.0,
+	"fade_idle": true,          # the buttons fade back while you're not touching them
+	"left_handed": false,       # steer on the right, jump/duck on the left
+	"look_buttons": "behind",   # off, behind (one button above jump), all (adds look left/right)
+	"swipe": true,
+	"swipe_dist": 55.0,         # px a finger must travel before a swipe counts
+	"motion": "off",            # off, tilt (steer by tilting), look (gyro look around)
+	"tilt_sens": 1.0,
+	"tilt_dead": 3.0,           # degrees of tilt ignored around centre
+	"tilt_invert": false,
+	"tilt_auto": true,          # recentre the tilt at the start of every run
+	"tilt_zero": 0.0,           # calibrated neutral angle
+	"gyro_sens": 1.0,
+	"dev_unlocked": false,
+	"rotation": "auto",         # auto (turns with the phone, locked during a run), portrait, landscape
+}
+const LEVEL_NAMES := {"quake": "Level: Valley collapse", "tsunami": "Level: Tsunami", "sky": "Level: Wingsuit skydive", "bike": "Level: Volcano escape", "car": "Level: The road home"}
+const STYLE_ORDER := ["cel", "ps1", "pastel", "retro"]
+const STYLE_NAMES := {"cel": "Cel shaded", "ps1": "PS1 / N64", "pastel": "Soft pastel", "retro": "90s retro"}
+const ACT := {"l": "js_left", "r": "js_right", "u": "js_up", "d": "js_down"}
+var S := SET_DEFAULTS.duplicate()
+var fx_shake := 1.0
+var fx_flash := 1.0
+var settings_btn: Button
+var dev_btn: Button
+var build_label: Label
+var touch_ui := DisplayServer.is_touchscreen_available() or OS.has_feature("mobile")
+var pad_nav := false            # last input was a keyboard or gamepad: show focus, navigate menus
+var start_frame := -1
+
+# command-line test flags, plus any the dev menu set before reloading the scene
+static func _args() -> PackedStringArray:
+	var a := OS.get_cmdline_user_args()
+	if Engine.has_meta("dev_flags"):
+		a.append_array(PackedStringArray(Engine.get_meta("dev_flags")))
+	return a
+
+# test flags work in debug builds, from the dev menu, or once the dev menu is unlocked
+static func _dev_ok() -> bool:
+	return OS.is_debug_build() or Engine.has_meta("dev_flags") or bool(Engine.get_meta("dev_unlocked", false))
+
+func _save_settings(extra: Dictionary = {}) -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(SETTINGS_FILE)
+	cfg.set_value("look", "style", style)
+	cfg.set_value("look", "lite", lite)
+	cfg.set_value("look", "ultra", ultra)
+	cfg.set_value("look", "difficulty", diff_base if loop_n > 0 else difficulty)
+	cfg.set_value("look", "surprise", surprise)
+	for k in extra:
+		cfg.set_value("look", k, extra[k])
+	for k in S:
+		cfg.set_value("settings", k, S[k])
+	cfg.save(SETTINGS_FILE)
+
+func _apply_settings() -> void:
+	fx_shake = float(S.shake)
+	fx_flash = float(S.flashes)
+	var v := float(S.volume)
+	AudioServer.set_bus_mute(0, v <= 0.001)
+	AudioServer.set_bus_volume_db(0, linear_to_db(maxf(v, 0.001)))
+	Engine.set_meta("dev_unlocked", bool(S.dev_unlocked))
+	if fps_label:
+		fps_label.visible = bool(S.show_fps)
+	_apply_text_size()
+	_layout_move_btns()
+	var a := float(S.button_opacity)
+	for b in move_btns:
+		b.modulate.a = a
+	for c in look_row.get_children():
+		c.modulate.a = a
+	if dev_btn:
+		dev_btn.visible = _dev_ok()
+
+func _show_buttons() -> bool:
+	match str(S.buttons):
+		"show":
+			return true
+		"hide":
+			return false
+	return touch_ui    # auto: on touch screens, until a keyboard or gamepad takes over
+
+# right-handed: steer bottom-left, jump/duck right. Left-handed mirrors it.
+func _layout_move_btns() -> void:
+	if move_btns.size() < 4:
+		return
+	var spec := [[0.0, 24.0, 290.0], [0.0, 330.0, 290.0], [1.0, -424.0, 400.0], [1.0, -424.0, 400.0]]
+	var lh := bool(S.left_handed)
+	for i in 4:
+		var sp: Array = spec[(1 - i) if (lh and i < 2) else i]
+		var ax: float = sp[0]
+		var x: float = sp[1]
+		if lh:
+			ax = 1.0 - ax
+			x = -(x + sp[2])
+		var b: Button = move_btns[i]
+		b.anchor_left = ax
+		b.anchor_right = ax
+		b.offset_left = x
+		b.offset_right = x + sp[2]
+	if look_row != null:
+		var jb: Button = move_btns[2]
+		look_row.anchor_left = jb.anchor_left
+		look_row.anchor_right = jb.anchor_left
+		look_row.anchor_top = 1.0
+		look_row.anchor_bottom = 1.0
+		look_row.offset_left = jb.offset_left
+		look_row.offset_right = jb.offset_right
+		look_row.offset_top = jb.offset_top - 136.0
+		look_row.offset_bottom = jb.offset_top - 20.0
+		# hug the outer edge, nearest the thumb's resting place
+		(look_row as HBoxContainer).alignment = BoxContainer.ALIGNMENT_BEGIN if lh else BoxContainer.ALIGNMENT_END
+
+# ---------------------------------------------------------------- input map (keyboard + gamepad)
+func _setup_input() -> void:
+	var defs := {
+		"js_left": [["k", KEY_LEFT], ["k", KEY_A], ["j", JOY_BUTTON_DPAD_LEFT]],
+		"js_right": [["k", KEY_RIGHT], ["k", KEY_D], ["j", JOY_BUTTON_DPAD_RIGHT]],
+		"js_up": [["k", KEY_UP], ["k", KEY_W], ["k", KEY_SPACE], ["j", JOY_BUTTON_A], ["j", JOY_BUTTON_DPAD_UP], ["a", JOY_AXIS_LEFT_Y, -1.0]],
+		"js_down": [["k", KEY_DOWN], ["k", KEY_S], ["k", KEY_CTRL], ["j", JOY_BUTTON_B], ["j", JOY_BUTTON_DPAD_DOWN], ["a", JOY_AXIS_LEFT_Y, 1.0]],
+		"js_look_left": [["k", KEY_Q], ["j", JOY_BUTTON_LEFT_SHOULDER]],
+		"js_look_right": [["k", KEY_E], ["j", JOY_BUTTON_RIGHT_SHOULDER]],
+		"js_look_back": [["k", KEY_X], ["j", JOY_BUTTON_Y]],
+		"js_pause": [["k", KEY_ESCAPE], ["k", KEY_P], ["j", JOY_BUTTON_START]],
+		"js_dev": [["k", KEY_F1], ["k", KEY_QUOTELEFT], ["j", JOY_BUTTON_BACK]],
+	}
+	for act in defs:
+		if InputMap.has_action(act):
+			InputMap.erase_action(act)
+		InputMap.add_action(act, 0.6)
+		for d in defs[act]:
+			var ev: InputEvent
+			match d[0]:
+				"k":
+					ev = InputEventKey.new()
+					ev.physical_keycode = d[1]
+				"j":
+					ev = InputEventJoypadButton.new()
+					ev.button_index = d[1]
+				"a":
+					ev = InputEventJoypadMotion.new()
+					ev.axis = d[1]
+					ev.axis_value = d[2]
+			ev.device = -1
+			InputMap.action_add_event(act, ev)
+
+func _h(k: String) -> bool:
+	return held[k] or sw_hold[k] or sw_pulse[k] > 0.0 or Input.is_action_pressed(ACT[k])
+
+# steering, -1..1: buttons/keys/swipes are full lock; otherwise the gamepad stick or the tilt
+func _steer() -> float:
+	var d := 0.0
+	if _h("l"):
+		d -= 1.0
+	if _h("r"):
+		d += 1.0
+	if d != 0.0:
+		return d
+	var jx := 0.0
+	for id in Input.get_connected_joypads():
+		var v := Input.get_joy_axis(id, JOY_AXIS_LEFT_X)
+		if absf(v) > absf(jx):
+			jx = v
+	if absf(jx) > 0.18:
+		return signf(jx) * minf(1.0, (absf(jx) - 0.18) / 0.7)
+	return tilt_v
+
+func _look_action() -> int:
+	if Input.is_action_pressed("js_look_back"):
+		return 2
+	if Input.is_action_pressed("js_look_left"):
+		return -1
+	if Input.is_action_pressed("js_look_right"):
+		return 1
+	return 0
+
+func _note_input_kind(e: InputEvent) -> void:
+	if e is InputEventKey or e is InputEventJoypadButton or (e is InputEventJoypadMotion and absf(e.axis_value) > 0.5):
+		if not pad_nav:
+			pad_nav = true
+			focus_sb.border_color.a = 1.0
+		touch_ui = false
+		if get_viewport().gui_get_focus_owner() == null:
+			_focus_default.call_deferred()
+	elif (e is InputEventScreenTouch or e is InputEventMouseButton) and e.device != InputEvent.DEVICE_ID_EMULATION:
+		if pad_nav:
+			pad_nav = false
+			focus_sb.border_color.a = 0.0
+		if e is InputEventScreenTouch:
+			touch_ui = true
+
+func _unhandled_input(e: InputEvent) -> void:
+	if e.is_echo():
+		return
+	if e.is_action_pressed("js_dev"):
+		if dev_box.visible:
+			_back_ov()
+		elif _dev_ok():
+			_open_dev()
+		get_viewport().set_input_as_handled()
+		return
+	var pause_k := e.is_action_pressed("js_pause")
+	if pause_k or e.is_action_pressed("ui_cancel"):
+		var done := true
+		if ov_stack.size() > 0:
+			_back_ov()
+		elif pause_k and _can_pause_now():
+			_pause()
+		else:
+			done = false
+		if done:
+			get_viewport().set_input_as_handled()
+
+func _notification(what: int) -> void:
+	if what in [NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_WM_WINDOW_FOCUS_OUT]:
+		if S.auto_pause and menu_box != null and _can_pause_now():
+			_pause()
+
+# ---------------------------------------------------------------- tilt steering
+var tilt_v := 0.0               # -1..1 steering from tilt
+var tilt_raw := 0.0             # degrees, right edge down is positive
+var tilt_ok := false            # a motion sensor is reporting
+var acc_lp := Vector3.ZERO
+
+func _update_tilt(dt: float) -> void:
+	var a := Input.get_gravity()
+	if a.length_squared() < 0.01:
+		a = Input.get_accelerometer()
+	tilt_ok = a.length_squared() > 0.01
+	if not tilt_ok:
+		tilt_v = 0.0
+		return
+	acc_lp = a if acc_lp == Vector3.ZERO else acc_lp.lerp(a, 1.0 - exp(-dt * 12.0))
+	# roll around the phone's long axis, the same whether it's held upright or tipped back
+	tilt_raw = rad_to_deg(atan2(acc_lp.x, Vector2(acc_lp.y, acc_lp.z).length()))
+	if S.motion != "tilt":
+		tilt_v = 0.0
+		return
+	var ang := tilt_raw - float(S.tilt_zero)
+	if S.tilt_invert:
+		ang = -ang
+	var dead := float(S.tilt_dead)
+	var full := maxf(dead + 2.0, 22.0 / float(S.tilt_sens))
+	tilt_v = signf(ang) * clampf((absf(ang) - dead) / (full - dead), 0.0, 1.0)
+
+func _calibrate_tilt() -> void:
+	if tilt_ok:
+		S.tilt_zero = snappedf(tilt_raw, 0.1)
+
+func _ask_motion_permission() -> void:
+	# iOS Safari only sends motion events after the page asks
+	if OS.has_feature("web"):
+		JavaScriptBridge.eval("if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) { DeviceMotionEvent.requestPermission().catch(function(){}); }")
+
+# ---------------------------------------------------------------- haptics
+func _buzz(ms: int, amp: float = -1.0) -> void:
+	if not S.haptics:
+		return
+	var k := float(S.haptic_strength)
+	Input.vibrate_handheld(int(ms * (0.5 + 0.5 * k)), clampf((1.0 if amp < 0.0 else amp) * k, 0.05, 1.0))
+
+# ---------------------------------------------------------------- pause
+func _can_pause() -> bool:
+	return menu_box != null and not menu_box.visible and state != "menu" and not get_tree().paused
+
+func _pause() -> void:
+	# pausing again during the 3-2-1 goes straight back to the pause screen
+	if resume_t > 0.0 and get_tree().paused:
+		resume_t = -1.0
+		count_label.visible = false
+		_open_ov(pause_box)
+		_pause_refresh()
+		return
+	if not _can_pause():
+		return
+	get_tree().paused = true
+	for k in held:
+		held[k] = false
+	swipes.clear()
+	_swipe_refresh()
+	look_dir = 0
+	_pause_refresh()
+	pause_restart.visible = tour < 0
+	pause_dev.visible = _dev_ok()
+	_open_ov(pause_box)
+
+func _unpause() -> void:
+	get_tree().paused = false
+	resume_t = -1.0
+	if count_label != null:
+		count_label.visible = false
+	# you've probably re-gripped the phone (or unfolded it): tilt starts from how you hold it now
+	if S.motion == "tilt" and S.tilt_auto:
+		_calibrate_tilt()
+	for b in ov_stack:
+		b.visible = false
+	ov_stack.clear()
+
+# ---------------------------------------------------------------- overlays
+var ov_root: Control
+var ov_stack: Array = []        # open overlays, top one last
+var ov_hint: Label
+var ov_hint_t := 0.0
+var focus_sb: StyleBoxFlat
+var pause_box: Control
+var pause_sub: Label
+var pause_restart: Button
+var pause_dev: Button
+var settings_box: Control
+var set_tabs := {}              # tab name -> [tab button, content VBox]
+var set_tab := "game"
+var set_rows: Array = []        # [row, value button or label, value Callable, show Callable, live]
+var dev_box: Control
+var dev_rows: Control
+var dev_input_label: Label
+var dev_input := bool(Engine.get_meta("dev_input", false))
+var dev_confirm_t := 0.0
+var build_taps := 0
+var build_tap_t := 0.0
+
+func _overlay_open() -> bool:
+	return ov_stack.size() > 0
+
+func _open_ov(box: Control) -> void:
+	for b in ov_stack:
+		b.visible = false
+	ov_stack.erase(box)
+	ov_stack.append(box)
+	box.visible = true
+	_reset_confirms()
+	_refresh_rows()
+	_focus_first(box)
+
+func _back_ov() -> void:
+	if ov_stack.is_empty():
+		return
+	var top: Control = ov_stack.pop_back()
+	top.visible = false
+	if top == pause_box:
+		_resume()
+		return
+	if top == end_box:
+		menu_box.visible = true
+	if top == ob_box and not onboarded:
+		onboarded = true
+		_save_progress()
+	if ov_stack.size() > 0:
+		var under: Control = ov_stack.back()
+		under.visible = true
+		_focus_first(under)
+	else:
+		_focus_default()
+
+func _focus_default() -> void:
+	if not pad_nav:
+		return
+	if ov_stack.size() > 0:
+		_focus_first(ov_stack.back())
+	elif menu_box.visible and play_btn.is_visible_in_tree():
+		play_btn.grab_focus()
+
+func _focus_first(n: Node) -> bool:
+	if not pad_nav:
+		return false
+	for c in n.get_children():
+		if c is Control and not c.visible:
+			continue
+		if c is Button and c.focus_mode != Control.FOCUS_NONE and not c.disabled:
+			c.grab_focus()
+			return true
+		if _focus_first(c):
+			return true
+	return false
+
+func _hint(text: String) -> void:
+	ov_hint.text = text
+	ov_hint_t = 2.2
+
+func _sb(bg: Color, radius: int, border: Color = Color(0, 0, 0, 0), bw: int = 0) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = bg
+	s.set_corner_radius_all(radius)
+	s.border_color = border
+	s.set_border_width_all(bw)
+	s.content_margin_left = 24
+	s.content_margin_right = 24
+	s.content_margin_top = 8
+	s.content_margin_bottom = 8
+	return s
+
+func _focusable(b: Button) -> void:
+	b.focus_mode = Control.FOCUS_ALL
+	b.add_theme_stylebox_override("focus", focus_sb)
+
+# a big rounded overlay button
+func _obtn(text: String, w: float = 0.0, h: float = 120.0, accent: bool = false) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.custom_minimum_size = Vector2(w, h)
+	b.add_theme_font_size_override("font_size", 44)
+	var fg := Color8(22, 12, 5) if accent else Color(1.0, 0.94, 0.84)
+	for k in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color", "font_hover_pressed_color"]:
+		b.add_theme_color_override(k, fg)
+	var bg := Color8(232, 120, 46) if accent else Color(0.16, 0.11, 0.08, 0.92)
+	b.add_theme_stylebox_override("normal", _sb(bg, 28))
+	b.add_theme_stylebox_override("hover", _sb(bg.lightened(0.06), 28))
+	b.add_theme_stylebox_override("pressed", _sb(Color(0.91, 0.47, 0.18, 0.9) if not accent else bg.darkened(0.15), 28))
+	b.add_theme_stylebox_override("disabled", _sb(Color(bg, 0.4), 28))
+	b.mouse_filter = Control.MOUSE_FILTER_PASS
+	_focusable(b)
+	return b
+
+# [box, scroll content VBox]: a full-screen dimmed panel with a title and a scrolling body
+func _ov_panel(title: String, top: float) -> Array:
+	var box := Control.new()
+	box.set_anchors_preset(Control.PRESET_FULL_RECT)
+	box.visible = false
+	ov_root.add_child(box)
+	var dim := ColorRect.new()
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim.offset_left = -4000
+	dim.offset_top = -4000
+	dim.offset_right = 4000
+	dim.offset_bottom = 4000
+	dim.color = Color(0.03, 0.02, 0.015, 0.9)
+	box.add_child(dim)
+	var t := Label.new()
+	t.text = title
+	t.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	t.offset_top = 70
+	t.offset_bottom = 190
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	t.add_theme_font_size_override("font_size", 84)
+	t.add_theme_color_override("font_color", Color8(246, 233, 210))
+	t.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	t.add_theme_constant_override("outline_size", 18)
+	box.add_child(t)
+	_fit_label(t, 84, 1000.0)
+	var sc := ScrollContainer.new()
+	sc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	sc.offset_left = 50
+	sc.offset_right = -50
+	sc.offset_top = top
+	sc.offset_bottom = -230
+	sc.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	sc.follow_focus = true
+	sc.add_theme_stylebox_override("panel", StyleBoxEmpty.new())
+	var bar := sc.get_v_scroll_bar()
+	bar.custom_minimum_size.x = 14
+	bar.add_theme_stylebox_override("scroll", _sb(Color(1, 1, 1, 0.06), 7))
+	bar.add_theme_stylebox_override("grabber", _sb(Color(1.0, 0.94, 0.84, 0.35), 7))
+	bar.add_theme_stylebox_override("grabber_highlight", _sb(Color(1.0, 0.94, 0.84, 0.5), 7))
+	bar.add_theme_stylebox_override("grabber_pressed", _sb(Color(1.0, 0.94, 0.84, 0.6), 7))
+	box.add_child(sc)
+	var vb := VBoxContainer.new()
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_theme_constant_override("separation", 14)
+	sc.add_child(vb)
+	return [box, vb]
+
+func _ov_footer(box: Control) -> HBoxContainer:
+	var hb := HBoxContainer.new()
+	hb.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	hb.offset_left = 50
+	hb.offset_right = -50
+	hb.offset_top = -200
+	hb.offset_bottom = -60
+	hb.alignment = BoxContainer.ALIGNMENT_CENTER
+	hb.add_theme_constant_override("separation", 30)
+	box.add_child(hb)
+	return hb
+
+func _header(parent: Control, text: String, show_fn: Callable = Callable()) -> void:
+	var l := Label.new()
+	l.text = text.to_upper()
+	l.custom_minimum_size.y = 84
+	l.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	_ts(l, 32)
+	l.add_theme_color_override("font_color", Color8(240, 150, 80))
+	parent.add_child(l)
+	if show_fn.is_valid():
+		set_rows.append([l, null, Callable(), show_fn, false])
+
+func _note(parent: Control, text: String, show_fn: Callable = Callable(), value_fn: Callable = Callable()) -> void:
+	var l := Label.new()
+	l.text = text
+	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_ts(l, 32)
+	l.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84, 0.62))
+	parent.add_child(l)
+	set_rows.append([l, l, value_fn, show_fn, value_fn.is_valid()])
+
+# one setting: label on the left, < value > on the right. Tap the value (or press accept) to step
+# forward, left/right on a keyboard or gamepad steps either way.
+func _row(parent: Control, label: String, value_fn: Callable, step_fn: Callable, show_fn: Callable = Callable()) -> void:
+	var row := PanelContainer.new()
+	row.add_theme_stylebox_override("panel", _sb(Color(0.12, 0.085, 0.06, 0.7), 24))
+	row.custom_minimum_size.y = 118
+	row.mouse_filter = Control.MOUSE_FILTER_PASS
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 8)
+	row.add_child(hb)
+	var lab := Label.new()
+	lab.text = label
+	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_ts(lab, 38)
+	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	hb.add_child(lab)
+	var step := func(d: int):
+		step_fn.call(d)
+		_settings_changed()
+	var val := Button.new()
+	for d in [-1, 1]:
+		var a := Button.new()
+		a.icon = _arrow_tex(Vector2(d, 0))
+		a.expand_icon = true
+		a.custom_minimum_size = Vector2(92, 92)
+		a.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+		a.focus_mode = Control.FOCUS_NONE
+		a.mouse_filter = Control.MOUSE_FILTER_PASS
+		a.add_theme_stylebox_override("normal", _sb(Color(1, 1, 1, 0.06), 46))
+		a.add_theme_stylebox_override("hover", _sb(Color(1, 1, 1, 0.1), 46))
+		a.add_theme_stylebox_override("pressed", _sb(Color(0.91, 0.47, 0.18, 0.7), 46))
+		a.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.85))
+		a.add_theme_color_override("icon_pressed_color", Color(1, 1, 1))
+		a.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84))
+		a.pressed.connect(func(): step.call(d))
+		if d < 0:
+			hb.add_child(a)
+			hb.add_child(val)
+		else:
+			hb.add_child(a)
+	val.custom_minimum_size = Vector2(300, 100)
+	val.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	val.clip_text = true
+	val.mouse_filter = Control.MOUSE_FILTER_PASS
+	_ts(val, 38)
+	for k in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color"]:
+		val.add_theme_color_override(k, Color8(250, 190, 120))
+	var clear := StyleBoxEmpty.new()
+	for k in ["normal", "hover", "pressed"]:
+		val.add_theme_stylebox_override(k, clear)
+	_focusable(val)
+	val.pressed.connect(func(): step.call(1))
+	val.gui_input.connect(func(e: InputEvent):
+		if e.is_action_pressed("ui_left"):
+			step.call(-1)
+			val.accept_event()
+		elif e.is_action_pressed("ui_right"):
+			step.call(1)
+			val.accept_event())
+	parent.add_child(row)
+	set_rows.append([row, val, value_fn, show_fn, false])
+
+func _row_bool(parent: Control, label: String, key: String, show_fn: Callable = Callable()) -> void:
+	_row(parent, label, func(): return "On" if S[key] else "Off", func(_d: int): S[key] = not S[key], show_fn)
+
+func _row_choice(parent: Control, label: String, key: String, values: Array, names: Array, show_fn: Callable = Callable()) -> void:
+	_row(parent, label, func(): return names[maxi(0, values.find(S[key]))],
+		func(d: int): S[key] = values[posmod(maxi(0, values.find(S[key])) + d, values.size())], show_fn)
+
+func _row_range(parent: Control, label: String, key: String, lo: float, hi: float, stp: float, fmt: Callable, show_fn: Callable = Callable()) -> void:
+	_row(parent, label, func(): return fmt.call(float(S[key])),
+		func(d: int): S[key] = clampf(snappedf(float(S[key]) + d * stp, stp), lo, hi), show_fn)
+
+func _row_action(parent: Control, label: String, btn_text: String, fn: Callable, show_fn: Callable = Callable()) -> Button:
+	var row := PanelContainer.new()
+	row.add_theme_stylebox_override("panel", _sb(Color(0.12, 0.085, 0.06, 0.7), 24))
+	row.custom_minimum_size.y = 118
+	row.mouse_filter = Control.MOUSE_FILTER_PASS
+	var hb := HBoxContainer.new()
+	row.add_child(hb)
+	var lab := Label.new()
+	lab.text = label
+	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_ts(lab, 38)
+	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	hb.add_child(lab)
+	var b := _obtn(btn_text, 330, 96)
+	b.add_theme_font_size_override("font_size", 36)
+	b.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	if fn.is_valid():
+		b.pressed.connect(fn)
+	hb.add_child(b)
+	parent.add_child(row)
+	set_rows.append([row, null, Callable(), show_fn, false])
+	return b
+
+func _pct(v: float) -> String:
+	return "%d%%" % int(round(v * 100.0))
+
+func _settings_changed() -> void:
+	_apply_settings()
+	_save_settings()
+	_refresh_rows()
+
+func _refresh_rows() -> void:
+	for r in set_rows:
+		if r[3].is_valid():
+			r[0].visible = r[3].call()
+		if r[1] != null and r[2].is_valid() and not r[4]:
+			r[1].text = str(r[2].call())
+	for f in set_sync:
+		f.call()
+
+# ---------------------------------------------------------------- build the overlays
+func _build_overlays() -> void:
+	var cl := CanvasLayer.new()
+	cl.layer = 5
+	add_child(cl)
+	var full := Control.new()
+	full.set_anchors_preset(Control.PRESET_FULL_RECT)
+	full.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	cl.add_child(full)
+	ov_root = Control.new()
+	ov_root.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	full.add_child(ov_root)
+	focus_sb = StyleBoxFlat.new()
+	focus_sb.draw_center = false
+	focus_sb.set_border_width_all(6)
+	focus_sb.set_corner_radius_all(28)
+	focus_sb.border_color = Color(1.0, 0.8, 0.45, 0.0)
+	focus_sb.expand_margin_left = 4
+	focus_sb.expand_margin_right = 4
+	focus_sb.expand_margin_top = 4
+	focus_sb.expand_margin_bottom = 4
+	_layout_ui()
+	# the main menu can be driven with a keyboard or gamepad too
+	for b in [play_btn, level_btn, diff_btn, settings_btn, extras_btn, update_btn, dev_btn]:
+		_focusable(b)
+	_build_pause()
+	_build_settings()
+	_build_dev()
+	_build_end()
+	_build_extras()
+	_build_onboard()
+	count_label = Label.new()
+	count_label.set_anchors_preset(Control.PRESET_FULL_RECT)
+	count_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	count_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	count_label.add_theme_font_size_override("font_size", 280)
+	count_label.add_theme_color_override("font_color", Color8(246, 233, 210))
+	count_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	count_label.add_theme_constant_override("outline_size", 32)
+	count_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	count_label.visible = false
+	ov_root.add_child(count_label)
+	ov_hint = Label.new()
+	ov_hint.set_anchors_preset(Control.PRESET_BOTTOM_WIDE)
+	ov_hint.offset_top = -330
+	ov_hint.offset_bottom = -240
+	ov_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	ov_hint.add_theme_font_size_override("font_size", 40)
+	ov_hint.add_theme_color_override("font_color", Color8(246, 233, 210))
+	ov_hint.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	ov_hint.add_theme_constant_override("outline_size", 12)
+	ov_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	ov_root.add_child(ov_hint)
+	dev_input_label = Label.new()
+	dev_input_label.position = Vector2(30, 170)
+	dev_input_label.add_theme_font_size_override("font_size", 28)
+	dev_input_label.add_theme_color_override("font_color", Color(0.6, 1.0, 0.6))
+	dev_input_label.add_theme_stylebox_override("normal", _sb(Color(0, 0, 0, 0.55), 12))
+	dev_input_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	dev_input_label.visible = false
+	ov_root.add_child(dev_input_label)
+
+func _build_pause() -> void:
+	pause_box = Control.new()
+	pause_box.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_box.visible = false
+	ov_root.add_child(pause_box)
+	_dim(pause_box, 0.55)
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	pause_box.add_child(cc)
+	var card := _card()
+	cc.add_child(card)
+	var vb := VBoxContainer.new()
+	vb.custom_minimum_size.x = 700
+	vb.add_theme_constant_override("separation", 24)
+	card.add_child(vb)
+	vb.add_child(_big_title("PAUSED", 84))
+	pause_sub = _text("", 40, Color8(240, 222, 196), false)
+	vb.add_child(pause_sub)
+	# where you stand: hearts, how far along, your best
+	var st := HBoxContainer.new()
+	st.alignment = BoxContainer.ALIGNMENT_CENTER
+	st.add_theme_constant_override("separation", 8)
+	vb.add_child(st)
+	var heart := _heart_tex()
+	for i in MAX_HEALTH:
+		var h := TextureRect.new()
+		h.texture = heart
+		h.custom_minimum_size = Vector2(46, 46)
+		h.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		h.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		st.add_child(h)
+		pause_hearts.append(h)
+	pause_stat = _text("", 36, Color8(250, 190, 120), false)
+	st.add_child(pause_stat)
+	var gap := Control.new()
+	gap.custom_minimum_size.y = 6
+	vb.add_child(gap)
+	var resume := _obtn("RESUME", 0, 150, true)
+	resume.add_theme_font_size_override("font_size", 64)
+	resume.pressed.connect(_resume)
+	vb.add_child(resume)
+	pause_restart = _obtn("Restart level")
+	_confirm(pause_restart, "Restart level", "Tap again to restart", func():
+		_go_home()
+		_start())
+	vb.add_child(pause_restart)
+	var stb := _obtn("Settings")
+	stb.pressed.connect(func(): _open_settings("controls"))
+	vb.add_child(stb)
+	pause_dev = _obtn("Developer")
+	pause_dev.pressed.connect(_open_dev)
+	vb.add_child(pause_dev)
+	var quit := _obtn("Quit to menu")
+	_confirm(quit, "Quit to menu", "Tap again to quit", _go_home)
+	vb.add_child(quit)
+
+func _open_settings(tab: String) -> void:
+	_set_tab(tab)
+	_open_ov(settings_box)
+
+func _set_tab(tab: String) -> void:
+	set_tab = tab
+	for k in set_tabs:
+		var on: bool = k == tab
+		set_tabs[k][1].visible = on
+		var b: Button = set_tabs[k][0]
+		var bg := Color8(232, 120, 46) if on else Color(0.16, 0.11, 0.08, 0.92)
+		b.add_theme_stylebox_override("normal", _sb(bg, 28))
+		b.add_theme_stylebox_override("hover", _sb(bg.lightened(0.06), 28))
+		for c in ["font_color", "font_hover_color", "font_focus_color"]:
+			b.add_theme_color_override(c, Color8(22, 12, 5) if on else Color(1.0, 0.94, 0.84))
+	_refresh_rows()
+
+func _build_settings() -> void:
+	var p := _ov_panel("SETTINGS", 340)
+	settings_box = p[0]
+	var body: VBoxContainer = p[1]
+	var tabs := HBoxContainer.new()
+	tabs.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	tabs.offset_left = 50
+	tabs.offset_right = -50
+	tabs.offset_top = 210
+	tabs.offset_bottom = 310
+	tabs.alignment = BoxContainer.ALIGNMENT_CENTER
+	tabs.add_theme_constant_override("separation", 20)
+	settings_box.add_child(tabs)
+	for t in [["game", "Game"], ["controls", "Controls"], ["display", "Display"]]:
+		var b := _obtn(t[1], 300, 100)
+		b.add_theme_font_size_override("font_size", 40)
+		b.pressed.connect(func(): _set_tab(t[0]))
+		tabs.add_child(b)
+		var vb := VBoxContainer.new()
+		vb.add_theme_constant_override("separation", 14)
+		body.add_child(vb)
+		set_tabs[t[0]] = [b, vb]
+	var mobile := func(): return OS.has_feature("mobile")
+	var g: VBoxContainer = set_tabs.game[1]
+	_header(g, "Gameplay")
+	_row(g, "Difficulty", func(): return DIFF_NAMES[diff_base if loop_n > 0 else difficulty], func(d: int):
+		difficulty = posmod((diff_base if loop_n > 0 else difficulty) + d, DIFF_NAMES.size())
+		diff_base = difficulty
+		_update_level_btn())
+	_row_seg(g, "Next level", ["In order", "Surprise me"], func(): return 1 if surprise else 0, func(i: int): surprise = i == 1)
+	_row_switch(g, "Pause when the app is in the background", "auto_pause")
+	_row_switch(g, "3-2-1 countdown when you resume", "resume_countdown")
+	_header(g, "Sound & vibration")
+	_row_slider(g, "Volume", "volume", 0.0, 1.0, 0.05, _pct)
+	_row_switch(g, "Vibration", "haptics")
+	_row_slider(g, "Vibration strength", "haptic_strength", 0.25, 1.0, 0.05, _pct, func(): return S.haptics)
+	_header(g, "Reset")
+	var rb := _row_action(g, "Put every setting back to how it started", "Reset", Callable())
+	_confirm(rb, "Reset", "Sure?", func():
+		var keep := {"dev_unlocked": S.dev_unlocked, "tilt_zero": S.tilt_zero}
+		S = SET_DEFAULTS.duplicate()
+		S.merge(keep, true)
+		_settings_changed()
+		_hint("Settings reset"))
+
+	var c: VBoxContainer = set_tabs.controls[1]
+	_header(c, "On-screen buttons")
+	_row_seg_key(c, "Buttons", "buttons", ["auto", "show", "hide"], ["Auto", "Show", "Hide"])
+	_note(c, "Auto shows them on touch screens and hides them once you play with a keyboard or gamepad.", func(): return S.buttons == "auto")
+	_row_seg_key(c, "Jump and duck on the", "left_handed", [false, true], ["Right", "Left"])
+	_row_slider(c, "Button opacity", "button_opacity", 0.25, 1.0, 0.05, _pct)
+	_row_switch(c, "Fade the buttons back while you're not touching them", "fade_idle")
+	_row_seg_key(c, "Look buttons", "look_buttons", ["off", "behind", "all"], ["Off", "Behind", "All"])
+	_note(c, "Behind sits just above jump. All adds look left and right beside it.", func(): return S.look_buttons != "off")
+	_header(c, "Swipe")
+	_row_switch(c, "Swipe controls", "swipe")
+	_row_seg_key(c, "Swipe sensitivity", "swipe_dist", [90.0, 55.0, 32.0], ["Low", "Medium", "High"], func(): return S.swipe)
+	_note(c, "Swipe anywhere off the buttons: left/right to steer, up to jump, down to duck. Keep your finger down to hold it.", func(): return S.swipe)
+	_header(c, "Motion")
+	_row_seg(c, "Motion controls", ["Off", "Tilt", "Look"], func(): return maxi(0, ["off", "tilt", "look"].find(S.motion)), func(i: int):
+		S.motion = ["off", "tilt", "look"][i]
+		if S.motion != "off":
+			_ask_motion_permission()
+		if S.motion == "tilt":
+			_calibrate_tilt())
+	_note(c, "Tilt the phone left and right to steer. Buttons and swipes still work and win over the tilt.", func(): return S.motion == "tilt")
+	_note(c, "Turn the phone to look around; it drifts back to the road on its own.", func(): return S.motion == "look")
+	_note(c, "", func(): return S.motion != "off", func():
+		if not tilt_ok:
+			return "No motion sensor is reporting on this device."
+		if S.motion == "tilt":
+			return "Tilt now %+.0f°   steering %+.2f" % [tilt_raw - float(S.tilt_zero), tilt_v]
+		return "Motion sensor OK")
+	_row_slider(c, "Tilt sensitivity", "tilt_sens", 0.5, 2.0, 0.05, func(v: float): return "%.2fx" % v, func(): return S.motion == "tilt")
+	_row_slider(c, "Tilt dead zone", "tilt_dead", 0.0, 10.0, 1.0, func(v: float): return "%d°" % int(v), func(): return S.motion == "tilt")
+	_row_switch(c, "Invert tilt", "tilt_invert", func(): return S.motion == "tilt")
+	_row_switch(c, "Recentre at the start of each run", "tilt_auto", func(): return S.motion == "tilt")
+	_row_action(c, "Hold the phone how you play, then", "Set centre", func():
+		_calibrate_tilt()
+		_settings_changed()
+		_hint("Tilt centred" if tilt_ok else "No motion sensor found"), func(): return S.motion == "tilt")
+	_row_slider(c, "Look sensitivity", "gyro_sens", 0.5, 2.0, 0.05, func(v: float): return "%.2fx" % v, func(): return S.motion == "look")
+	_header(c, "Keyboard & gamepad")
+	_note(c, "Steer: arrows, A/D or left stick\nJump: up, W, Space or (A)\nDuck: down, S, Ctrl or (B)\nLook: Q / E / X or LB / RB / (Y)\nPause: Esc, P or Start")
+	_header(c, "Help")
+	_row_action(c, "Pick buttons, swipe or tilt again", "Choose", func(): _open_onboard(Callable()))
+
+	var dsp: VBoxContainer = set_tabs.display[1]
+	_header(dsp, "Graphics")
+	_row(dsp, "Look", func(): return STYLE_NAMES.get(style, "Cel shaded"), func(d: int):
+		if not menu_box.visible:
+			_hint("Change the look from the main menu")
+			return
+		Engine.set_meta("reopen_settings", "display")
+		_save_and_reload("style", STYLE_ORDER[posmod(STYLE_ORDER.find(style) + d, STYLE_ORDER.size())]))
+	_row_seg(dsp, "Detail", ["Light", "Full", "Ultra"], func(): return 0 if lite else (2 if ultra else 1), func(i: int):
+		if i == (0 if lite else (2 if ultra else 1)):
+			return
+		if not menu_box.visible:
+			_hint("Change the detail from the main menu")
+			return
+		lite = i == 0
+		ultra = i == 2
+		Engine.set_meta("reopen_settings", "display")
+		_save_and_reload("lite", lite))
+	_note(dsp, "Changing the look or detail reloads the game.", func(): return menu_box.visible)
+	_header(dsp, "Text")
+	_row_seg_key(dsp, "Text size", "text_size", [1.0, 1.15, 1.3], ["Default", "Large", "Larger"])
+	_header(dsp, "Screen", mobile)
+	_row_seg_key(dsp, "Screen rotation", "rotation", ["auto", "portrait", "landscape"], ["Auto", "Portrait", "Landscape"], mobile)
+	_note(dsp, "Auto turns with the phone (and fills the big screen when a foldable is open), then stays put while you play.", func(): return OS.has_feature("mobile") and S.rotation == "auto")
+	_header(dsp, "Comfort")
+	_row_slider(dsp, "Screen shake", "shake", 0.0, 1.0, 0.05, _pct)
+	_row_slider(dsp, "Flashes", "flashes", 0.25, 1.0, 0.05, _pct)
+	_row_switch(dsp, "Show frame rate", "show_fps")
+
+	var foot := _ov_footer(settings_box)
+	var done := _obtn("Done", 500, 120, true)
+	done.pressed.connect(_back_ov)
+	foot.add_child(done)
+
+# ---------------------------------------------------------------- dev menu
+const DEV_WARPS := [
+	["Valley: run", ["--autostart", "--nocine"]],
+	["Valley: opening", ["--autostart"]],
+	["Valley: cliff jump", ["--autostart", "--nocine", "--jump"]],
+	["Valley: cave", ["--cave"]],
+	["Underworld", ["--under"]],
+	["Underworld: end", ["--underend"]],
+	["Tsunami", ["--autostart", "--tsunami"]],
+	["Tsunami: seaplane", ["--rescue"]],
+	["The deep", ["--deep"]],
+	["Skydive", ["--sky", "--autostart"]],
+	["Skydive: rift", ["--sky", "--autostart", "--rift"]],
+	["Skydive: chute", ["--skyend"]],
+	["Sky end: quake", ["--skyend", "--endquake"]],
+	["Sky end: tsunami", ["--skyend", "--endtsunami"]],
+	["Space", ["--space"]],
+	["Space: black hole", ["--spaceend"]],
+	["Volcano bike", ["--bike", "--autostart"]],
+	["Bike: geode", ["--bike", "--autostart", "--geode"]],
+	["Bike: bigfoot", ["--bike", "--autostart", "--bigfoot"]],
+	["Bike: ending", ["--bike", "--autostart", "--bikeend"]],
+	["Road home (car)", ["--car", "--autostart"]],
+	["Car: junction", ["--bike", "--autostart", "--carend"]],
+	["Ending: home", ["--bike", "--autostart", "--carend", "--goleft"]],
+	["Ending: coast", ["--bike", "--autostart", "--carend", "--goright"]],
+	["Ending: doom", ["--bike", "--autostart", "--carend", "--stay"]],
+	["Rainbow bridge", ["--rainbow"]],
+	["Animation tour", ["--tour"]],
+]
+
+func _open_dev() -> void:
+	if not _dev_ok():
+		return
+	_open_ov(dev_box)
+
+func _dev_warp(flags: Array) -> void:
+	Engine.set_meta("dev_flags", PackedStringArray(flags))
+	get_tree().paused = false
+	get_tree().reload_current_scene()
+
+func _build_dev() -> void:
+	var p := _ov_panel("DEVELOPER", 230)
+	dev_box = p[0]
+	var vb: VBoxContainer = p[1]
+	_header(vb, "Tools")
+	_row(vb, "God mode (no damage)", func(): return "On" if test_god else "Off", func(_d: int):
+		test_god = not test_god
+		Engine.set_meta("dev_god", test_god))
+	_row_bool(vb, "Frame rate and draw calls", "show_fps")
+	_row(vb, "Input readout", func(): return "On" if dev_input else "Off", func(_d: int):
+		dev_input = not dev_input
+		Engine.set_meta("dev_input", dev_input))
+	_row(vb, "Game speed", func(): return "%sx" % str(Engine.time_scale), func(d: int):
+		var sp := [0.25, 0.5, 1.0, 2.0, 4.0]
+		var i := sp.find(Engine.time_scale)
+		Engine.time_scale = sp[clampi((2 if i < 0 else i) + d, 0, sp.size() - 1)])
+	var in_run := func(): return _in_run()
+	_header(vb, "This run", in_run)
+	var b1 := _row_action(vb, "Hearts", "Refill", func():
+		health = max_hp()
+		_hint("Hearts refilled"), in_run)
+	b1.custom_minimum_size.x = 330
+	_row_action(vb, "Take a hit", "Hit me", func():
+		_unpause()
+		invuln = 0.0
+		var g := test_god
+		test_god = false
+		_hit(1, "The dev menu got you.")
+		test_god = g, in_run)
+	_row_action(vb, "End the run", "Die now", func():
+		_unpause()
+		_end(false, "The dev menu got you."), in_run)
+	_header(vb, "Warp to (reloads the game)")
+	var grid := GridContainer.new()
+	grid.columns = 2
+	grid.add_theme_constant_override("h_separation", 14)
+	grid.add_theme_constant_override("v_separation", 14)
+	vb.add_child(grid)
+	for w in DEV_WARPS:
+		var b := _obtn(w[0], 0, 100)
+		b.add_theme_font_size_override("font_size", 34)
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.pressed.connect(func(): _dev_warp(w[1]))
+		grid.add_child(b)
+	_header(vb, "Saved data")
+	_row_action(vb, "Reset all settings", "Reset", func():
+		var keep := {"dev_unlocked": S.dev_unlocked}
+		S = SET_DEFAULTS.duplicate()
+		S.merge(keep, true)
+		_settings_changed()
+		_hint("Settings reset"))
+	_row_action(vb, "Records, tips, the opening and the first-launch controls picker", "Clear", func():
+		rec_best = {}
+		rec_cleared = {}
+		tips_seen = []
+		onboarded = false
+		cine_seen = false
+		_save_progress()
+		_update_level_btn()
+		_hint("Progress cleared"))
+	_row_action(vb, "Erase everything saved (look, difficulty, settings, records)", "Erase", func():
+		var now := Time.get_ticks_msec() * 0.001
+		if now - dev_confirm_t > 3.0:
+			dev_confirm_t = now
+			_hint("Tap Erase again to confirm")
+			return
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(SETTINGS_FILE))
+		Engine.remove_meta("dev_unlocked")
+		get_tree().paused = false
+		get_tree().reload_current_scene())
+	_row_action(vb, "Hide the developer menu again", "Lock", func():
+		S.dev_unlocked = false
+		_settings_changed()
+		_update_level_btn()
+		_back_ov(), func(): return S.dev_unlocked and not OS.is_debug_build())
+	_header(vb, "About")
+	_note(vb, "", Callable(), func():
+		var vs := get_viewport().get_visible_rect().size
+		return "Build %d (%s)\nGodot %s, %s renderer\n%s %s, screen %dx%d\nGamepads: %d   motion sensor: %s\nFlags: %s" % [
+			GAME_BUILD, "debug" if OS.is_debug_build() else "release",
+			Engine.get_version_info().string, RenderingServer.get_current_rendering_method(),
+			OS.get_name(), OS.get_model_name(), int(vs.x), int(vs.y),
+			Input.get_connected_joypads().size(), "yes" if tilt_ok else "no",
+			" ".join(_args()) if _args().size() > 0 else "none"])
+	var foot := _ov_footer(dev_box)
+	var done := _obtn("Done", 500, 120, true)
+	done.pressed.connect(_back_ov)
+	foot.add_child(done)
+
+func _on_build_tap(e: InputEvent) -> void:
+	if not (e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT):
+		return
+	var now := Time.get_ticks_msec() * 0.001
+	build_taps = build_taps + 1 if now - build_tap_t < 1.0 else 1
+	build_tap_t = now
+	if _dev_ok():
+		if build_taps >= 3:
+			build_taps = 0
+			_open_dev()
+	elif build_taps >= 7:
+		S.dev_unlocked = true
+		_settings_changed()
+		_update_level_btn()
+		_hint("Developer menu unlocked")
+	elif build_taps >= 3:
+		_hint("%d more taps" % (7 - build_taps))
+
+# per frame, also while paused
+func _update_overlays(dt: float) -> void:
+	if ov_root == null:
+		return
+	ov_hint_t -= dt / maxf(Engine.time_scale, 0.01)
+	ov_hint.modulate.a = clampf(ov_hint_t / 0.4, 0.0, 1.0)
+	_update_countdown(dt)
+	if ov_stack.size() > 0:
+		for r in set_rows:
+			if r[4] and r[0].is_visible_in_tree():
+				r[1].text = str(r[2].call())
+	if not get_tree().paused and Input.is_action_just_pressed("js_up") and Engine.get_process_frames() != start_frame and ov_stack.is_empty():
+		_jump()
+	dev_input_label.visible = dev_input
+	if dev_input:
+		var ks := ""
+		for k in ["l", "r", "u", "d"]:
+			ks += k.to_upper() if _h(k) else "-"
+		var jy := 0.0
+		for id in Input.get_connected_joypads():
+			jy = Input.get_joy_axis(id, JOY_AXIS_LEFT_Y)
+		dev_input_label.text = "held %s  steer %+.2f\nswipes %d  touch ui %s  pad nav %s\ntilt %+.1f° (zero %+.1f) -> %+.2f\ngyro %s\npads %d  stick y %+.2f  look %d\nstate %s  level %s  speed %sx" % [
+			ks, _steer(), swipes.size(), str(touch_ui), str(pad_nav),
+			tilt_raw, float(S.tilt_zero), tilt_v, str(Input.get_gyroscope().snappedf(0.01)),
+			Input.get_connected_joypads().size(), jy, look_dir if look_dir != 0 else _look_action(),
+			state, level, str(Engine.time_scale)]
+
+# a menu picker: < value >. Tap the value to step forward; left/right on a keyboard or gamepad.
+func _picker(parent: Control, y: float, step: Callable) -> Button:
+	var mid := _btn("", 0.5, 0.5, -280, y, 560, 110)
+	mid.add_theme_font_size_override("font_size", 36)
+	mid.clip_text = true
+	mid.pressed.connect(func(): step.call(1))
+	mid.gui_input.connect(func(e: InputEvent):
+		if e.is_action_pressed("ui_left"):
+			step.call(-1)
+			mid.accept_event()
+		elif e.is_action_pressed("ui_right"):
+			step.call(1)
+			mid.accept_event())
+	parent.add_child(mid)
+	for d in [-1, 1]:
+		var a := _btn("", 0.5, 0.5, -400.0 if d < 0 else 290.0, y, 110, 110)
+		a.icon = _arrow_tex(Vector2(d, 0))
+		a.expand_icon = true
+		a.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		a.add_theme_color_override("icon_normal_color", Color(1.0, 0.94, 0.84, 0.9))
+		a.add_theme_color_override("icon_pressed_color", Color(1.0, 0.94, 0.84, 1.0))
+		a.add_theme_color_override("icon_hover_color", Color(1.0, 0.94, 0.84, 0.9))
+		a.pressed.connect(func(): step.call(d))
+		parent.add_child(a)
+	return mid
+
+func _cycle_level(d: int) -> void:
+	retry_level = LEVEL_ORDER[posmod(LEVEL_ORDER.find(retry_level) + d, LEVEL_ORDER.size())]
+	_update_level_btn()
+	preview_dirty = true
+
+# ---------------------------------------------------------------- screens: rotation, folding
+# The game lays itself out for any shape: portrait on a phone or a foldable's outer screen,
+# landscape on a foldable's inner screen or a tablet. In menus (and while paused) the screen turns
+# with the phone; during a run it stays as it is, so tilting to steer can never flip it.
+const OV_MAX_W := 1200.0        # overlay panels stay this wide (canvas units) on wide screens
+var screen_shape := ""          # "portrait" / "landscape", from the window
+var screen_size := Vector2.ZERO
+var orient_set := -1
+
+func _screen_changed(vs: Vector2) -> void:
+	var shape := "landscape" if vs.x > vs.y * 1.05 else "portrait"
+	var big := screen_size != Vector2.ZERO and (absf(vs.x - screen_size.x) > screen_size.x * 0.12 or absf(vs.y - screen_size.y) > screen_size.y * 0.12)
+	var changed := screen_shape != "" and (shape != screen_shape or big)
+	screen_shape = shape
+	screen_size = vs
+	if not changed:
+		return
+	# the phone was folded, unfolded or turned: the safe area can settle a moment after the size,
+	# so fit the UI again shortly, and give the player a breather if a run is on
+	get_tree().create_timer(0.25).timeout.connect(_layout_ui)
+	if OS.has_feature("mobile") and S.auto_pause and _can_pause_now():
+		_pause()
+
+func _update_orientation() -> void:
+	if not OS.has_feature("mobile"):
+		return
+	var o := DisplayServer.SCREEN_SENSOR
+	match str(S.rotation):
+		"portrait":
+			o = DisplayServer.SCREEN_PORTRAIT
+		"landscape":
+			o = DisplayServer.SCREEN_SENSOR_LANDSCAPE
+		_:
+			if _in_run() and not get_tree().paused:
+				o = DisplayServer.SCREEN_SENSOR_LANDSCAPE if screen_shape == "landscape" else DisplayServer.SCREEN_PORTRAIT
+	if o != orient_set:
+		orient_set = o
+		DisplayServer.screen_set_orientation(o)
+
+# ================================================================ run flow: progress, end card, onboarding
+# Records (best % and cleared levels), whether you've seen the opening and the first-launch
+# controls picker, and which one-time tips you've had, live in [progress] in the same file.
+var rec_best := {}              # level key -> best % reached
+var rec_cleared := {}           # level key -> true once finished
+var onboarded := false          # the "how will you play?" screen has been seen
+var tips_seen: Array = []       # one-time tips already shown: steer, jump, duck
+var cur_lvl := ""               # the level being played (follows retry_level through a run)
+var run_clock := 0.0             # seconds in this run, for the end card
+var hud_a := 0.0                # movement buttons, faded in/out with whether you're in control
+var hud_idle := 0.0             # seconds since you last touched an on-screen button
+var look_side: Array = []       # the look left/right buttons (shown with look_buttons = all)
+var prog_box: Control
+var prog_fill: Panel
+var prog_best: ColorRect
+var tip_box: Control
+var tip_label: Label
+var tip_t := 0.0
+var level_info: Label
+var extras_btn: Button
+var extras_box: Control
+var end_box: Control
+var end_title: Label
+var end_why: Label
+var end_area: Label
+var end_bar: Control
+var end_fill: Panel
+var end_tick: ColorRect
+var end_stats: Label
+var end_badge: Label
+var end_again: Button
+var ob_box: Control
+var ob_cards := {}
+var ob_pick := "buttons"
+var ob_then := Callable()
+var pause_hearts: Array = []
+var pause_stat: Label
+var count_label: Label
+var resume_t := -1.0
+const RESUME_STEP := 0.6        # seconds per number of the 3-2-1
+var set_sync: Array = []        # Callables that make a settings control match S
+var confirm_btns: Array = []    # [button, label]: two-tap buttons, reset whenever a screen opens
+var ts_nodes: Array = []        # [Control, base font size]: text that follows the text size setting
+var sw_tex := {}
+var knob_tex := {}
+
+func _load_progress() -> void:
+	var cfg := ConfigFile.new()
+	if cfg.load(SETTINGS_FILE) != OK:
+		return
+	cine_seen = bool(cfg.get_value("progress", "cine_seen", false))
+	onboarded = bool(cfg.get_value("progress", "onboarded", false))
+	var b = cfg.get_value("progress", "best", {})
+	rec_best = b if typeof(b) == TYPE_DICTIONARY else {}
+	var c = cfg.get_value("progress", "cleared", {})
+	rec_cleared = c if typeof(c) == TYPE_DICTIONARY else {}
+	var t = cfg.get_value("progress", "tips", [])
+	tips_seen = t if typeof(t) == TYPE_ARRAY else []
+
+func _save_progress() -> void:
+	var cfg := ConfigFile.new()
+	cfg.load(SETTINGS_FILE)
+	cfg.set_value("progress", "cine_seen", cine_seen)
+	cfg.set_value("progress", "onboarded", onboarded)
+	cfg.set_value("progress", "best", rec_best)
+	cfg.set_value("progress", "cleared", rec_cleared)
+	cfg.set_value("progress", "tips", tips_seen)
+	cfg.save(SETTINGS_FILE)
+
+# records count only for real runs: not the tour, dev warps or god mode
+func _records_on() -> bool:
+	return tour < 0 and not Engine.has_meta("dev_flags") and not test_god
+
+func _level_cleared(k: String) -> void:
+	if not _records_on() or not LEVEL_ORDER.has(k):
+		return
+	rec_cleared[k] = true
+	rec_best[k] = 100
+	_save_progress()
+
+func _level_title(k: String) -> String:
+	return str(LEVEL_NAMES.get(k, "")).trim_prefix("Level: ")
+
+func _record_text(k: String) -> String:
+	if rec_cleared.get(k, false):
+		return "Cleared"
+	var b := int(rec_best.get(k, 0))
+	return ("Best %d%%" % b) if b > 0 else "No record yet"
+
+func _level_info_text(k: String) -> String:
+	if rec_cleared.get(k, false):
+		return "Cleared"
+	var b := int(rec_best.get(k, 0))
+	return ("Your best: %d%%" % b) if b > 0 else ""
+
+func _in_run() -> bool:
+	return menu_box != null and not menu_box.visible and state != "menu"
+
+# you're actually steering: not a cutscene, the tour, a menu or a scripted moment
+func _interactive() -> bool:
+	return tour < 0 and _in_run() and state in ["play", "bike", "carrun"]
+
+func _secret() -> bool:
+	return space or under or deep
+
+func _area_name() -> String:
+	if space:
+		return "Deep space"
+	if under:
+		return "The underworld"
+	if deep:
+		return "The deep"
+	return _level_title(cur_lvl if cur_lvl != "" else retry_level)
+
+# 0..1 along whatever you're on right now
+func _run_progress() -> float:
+	if bike_on:
+		if car_mode:
+			return clampf((bt - BIKE_LEN) / CAR_LEN, 0.0, 1.0)
+		return clampf(bt / BIKE_LEN, 0.0, 1.0)
+	if space:
+		return clampf(dist / SPACE_LEN, 0.0, 1.0)
+	if level == "sky":
+		var alt: float = sky_alt() if state == "play" else chute_alt
+		if state == "skyintro":
+			alt = SKY_ALT0
+		return clampf(1.0 - alt / SKY_ALT0, 0.0, 1.0)
+	return clampf(dist / LEVEL_LEN, 0.0, 1.0)
+
+func _progress_text() -> String:
+	if level == "sky" and not space and not bike_on and state in ["play", "chute"]:
+		return "ALT %d m" % int(maxf(0.0, sky_alt() if state == "play" else chute_alt))
+	return "%d%%" % int(_run_progress() * 100.0)
+
+func _run_info() -> Dictionary:
+	return {"key": cur_lvl if cur_lvl != "" else retry_level, "prog": _run_progress(), "area": _area_name(), "eligible": not _secret()}
+
+# the collapse (or wave) behind you: how close, 0 far .. 1 on your heels
+func _danger() -> float:
+	if state != "play" or bike_on or space or level == "sky":
+		return 0.0
+	return clampf(1.0 - (chase - 2.0) / 16.0, 0.0, 1.0)
+
+func _fmt_time(t: float) -> String:
+	var s := int(t)
+	return "%d:%02d" % [s / 60, s % 60]
+
+# ---------------------------------------------------------------- text helpers
+func _ts(c: Control, base: int) -> void:
+	ts_nodes.append([c, base])
+	c.add_theme_font_size_override("font_size", int(base * float(S.text_size)))
+
+func _apply_text_size() -> void:
+	for t in ts_nodes:
+		if is_instance_valid(t[0]):
+			(t[0] as Control).add_theme_font_size_override("font_size", int(t[1] * float(S.text_size)))
+
+# shrink a one-line label until it fits `avail` canvas units, starting from `base`
+func _fit_label(l: Label, base: int, avail: float) -> void:
+	var f := l.get_theme_font("font")
+	var ol := l.get_theme_constant("outline_size")
+	var fs := base
+	while fs > 36 and f.get_string_size(l.text, HORIZONTAL_ALIGNMENT_LEFT, -1, fs).x + ol * 2 > avail:
+		fs -= 4
+	l.add_theme_font_size_override("font_size", fs)
+
+func _fit_title() -> void:
+	if title_label != null and ui_root != null:
+		_fit_label(title_label, 130, ui_root.size.x - 90.0)
+
+func _flat(c: Color, radius: int, border: Color = Color(0, 0, 0, 0), bw: int = 0) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = c
+	s.set_corner_radius_all(radius)
+	s.border_color = border
+	s.set_border_width_all(bw)
+	return s
+
+func _card() -> PanelContainer:
+	var card := PanelContainer.new()
+	var sb := _sb(Color(0.07, 0.05, 0.035, 0.95), 40, Color(1.0, 0.92, 0.78, 0.16), 3)
+	sb.content_margin_left = 54
+	sb.content_margin_right = 54
+	sb.content_margin_top = 44
+	sb.content_margin_bottom = 54
+	card.add_theme_stylebox_override("panel", sb)
+	return card
+
+func _dim(parent: Control, a: float) -> void:
+	var dim := ColorRect.new()
+	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
+	dim.offset_left = -4000
+	dim.offset_top = -4000
+	dim.offset_right = 4000
+	dim.offset_bottom = 4000
+	dim.color = Color(0.03, 0.02, 0.015, a)
+	parent.add_child(dim)
+
+func _big_title(text: String, size: int) -> Label:
+	var t := Label.new()
+	t.text = text
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	t.add_theme_font_size_override("font_size", size)
+	t.add_theme_color_override("font_color", Color8(246, 233, 210))
+	t.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	t.add_theme_constant_override("outline_size", 18)
+	return t
+
+func _text(text: String, base: int, col: Color = Color(1.0, 0.94, 0.84), wrap: bool = true) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	if wrap:
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	l.add_theme_color_override("font_color", col)
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(l, base)
+	return l
+
+# a button that needs a second tap within 3 s: for things you can't take back mid-run
+func _confirm(b: Button, label: String, armed: String, fn: Callable) -> void:
+	confirm_btns.append([b, label])
+	b.pressed.connect(func():
+		var now := Time.get_ticks_msec()
+		if b.has_meta("armed") and now - int(b.get_meta("armed")) < 3000:
+			b.remove_meta("armed")
+			b.text = label
+			fn.call()
+			return
+		b.set_meta("armed", now)
+		b.text = armed
+		get_tree().create_timer(3.0, true).timeout.connect(func():
+			if b.has_meta("armed") and Time.get_ticks_msec() - int(b.get_meta("armed")) >= 2900:
+				b.remove_meta("armed")
+				b.text = label))
+
+func _reset_confirms() -> void:
+	for c in confirm_btns:
+		var b: Button = c[0]
+		if b.has_meta("armed"):
+			b.remove_meta("armed")
+		b.text = c[1]
+
+func _close_all_ov() -> void:
+	for b in ov_stack:
+		b.visible = false
+	ov_stack.clear()
+
+# ---------------------------------------------------------------- HUD: progress bar, buttons, tips
+func _build_progress(root: Control) -> void:
+	prog_box = Control.new()
+	prog_box.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	prog_box.offset_left = 34
+	prog_box.offset_right = -250
+	prog_box.offset_top = 110
+	prog_box.offset_bottom = 128
+	prog_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_box.visible = false
+	root.add_child(prog_box)
+	var track := Panel.new()
+	track.set_anchors_preset(Control.PRESET_FULL_RECT)
+	track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	track.add_theme_stylebox_override("panel", _flat(Color(0.05, 0.03, 0.02, 0.5), 9, Color(1.0, 0.92, 0.78, 0.4), 2))
+	prog_box.add_child(track)
+	prog_fill = Panel.new()
+	prog_fill.anchor_bottom = 1.0
+	prog_fill.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_fill.add_theme_stylebox_override("panel", _flat(Color8(232, 120, 46), 9))
+	prog_box.add_child(prog_fill)
+	# your best so far on this level, as a tick on the bar
+	prog_best = ColorRect.new()
+	prog_best.color = Color(1.0, 0.94, 0.84, 0.9)
+	prog_best.anchor_bottom = 1.0
+	prog_best.offset_left = -2
+	prog_best.offset_right = 2
+	prog_best.offset_top = -7
+	prog_best.offset_bottom = 7
+	prog_best.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	prog_box.add_child(prog_best)
+	pct_label = Label.new()
+	pct_label.anchor_left = 1.0
+	pct_label.anchor_right = 1.0
+	pct_label.offset_left = -320
+	pct_label.offset_top = -66
+	pct_label.offset_bottom = -8
+	pct_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	pct_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
+	pct_label.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	pct_label.add_theme_color_override("font_outline_color", Color8(20, 12, 6))
+	pct_label.add_theme_constant_override("outline_size", 10)
+	pct_label.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_ts(pct_label, 42)
+	prog_box.add_child(pct_label)
+	# one-time tips, in the top third where they don't cover the road ahead
+	tip_box = CenterContainer.new()
+	tip_box.set_anchors_preset(Control.PRESET_TOP_WIDE)
+	tip_box.offset_top = 300
+	tip_box.offset_bottom = 470
+	tip_box.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tip_box.modulate.a = 0.0
+	root.add_child(tip_box)
+	var pc := PanelContainer.new()
+	var tsb := _sb(Color(0.05, 0.03, 0.02, 0.74), 32)
+	tsb.content_margin_left = 36
+	tsb.content_margin_right = 36
+	tsb.content_margin_top = 18
+	tsb.content_margin_bottom = 20
+	pc.add_theme_stylebox_override("panel", tsb)
+	pc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tip_box.add_child(pc)
+	tip_label = _text("", 44)
+	tip_label.custom_minimum_size.x = 820
+	pc.add_child(tip_label)
+
+# lighter on-screen buttons: an outline over a faint fill, so the road shows through
+func _hud_style(b: Button) -> void:
+	var n := _style(Color(0.06, 0.04, 0.03, 0.16))
+	n.border_color = Color(1.0, 0.92, 0.78, 0.45)
+	n.set_border_width_all(4)
+	var pr := _style(Color(0.91, 0.47, 0.18, 0.45))
+	pr.border_color = Color(1.0, 0.85, 0.6, 0.85)
+	pr.set_border_width_all(4)
+	b.add_theme_stylebox_override("normal", n)
+	b.add_theme_stylebox_override("hover", n)
+	b.add_theme_stylebox_override("pressed", pr)
+	b.button_down.connect(func(): hud_idle = 0.0)
+
+func _update_hud(dt: float) -> void:
+	# a fade left over from the moment a run ended never sits on top of a menu: it lifts
+	if state == "menu" and black_rect.color.a > 0.0:
+		black_rect.color.a = move_toward(black_rect.color.a, 0.0, dt * 1.6)
+	# the menu shows the scene, not your arms (the bike and car previews keep their hands)
+	if state == "menu" and not bike_on:
+		for a in hands:
+			a.visible = false
+	var in_run := _in_run() and tour < 0
+	if in_run:
+		run_clock += dt
+		# a level is cleared when the run moves on to the next one
+		if cur_lvl == "":
+			cur_lvl = retry_level
+		elif retry_level != cur_lvl:
+			_level_cleared(cur_lvl)
+			cur_lvl = retry_level
+	# movement buttons: shown only while you're in control, fading back when unused
+	var want := _interactive() and _show_buttons()
+	if want and hud_a <= 0.0:
+		hud_idle = 0.0
+	hud_a = move_toward(hud_a, 1.0 if want else 0.0, dt * 6.0)
+	hud_idle += dt
+	var k := 1.0
+	if S.fade_idle and hud_idle > 4.0:
+		k = lerpf(1.0, 0.3, clampf((hud_idle - 4.0) / 0.8, 0.0, 1.0))
+	var a := float(S.button_opacity) * hud_a * k
+	for b in move_btns:
+		b.visible = hud_a > 0.0
+		b.modulate.a = a
+	var lm := str(S.look_buttons)
+	look_row.visible = hud_a > 0.0 and lm != "off" and state == "play" and level != "sky"
+	look_row.modulate.a = a
+	for b in look_side:
+		b.visible = lm == "all"
+	# progress along the level, with your best as a tick; it reddens as the collapse closes in
+	var bar := in_run and state in ["play", "bike", "carrun", "chute"]
+	prog_box.visible = bar
+	if bar:
+		prog_fill.anchor_right = _run_progress()
+		prog_fill.offset_right = 0.0
+		var c := Color8(232, 120, 46)
+		var near := _danger()
+		if near > 0.0:
+			c = c.lerp(Color8(214, 38, 28), near)
+			if near > 0.6:
+				c.a = 0.55 + 0.45 * absf(sin(run_clock * 7.0))
+		(prog_fill.get_theme_stylebox("panel") as StyleBoxFlat).bg_color = c
+		var best := int(rec_best.get(cur_lvl, 0)) if not _secret() else 0
+		prog_best.visible = best > 0 and best < 100
+		prog_best.anchor_left = best / 100.0
+		prog_best.anchor_right = best / 100.0
+		pct_label.text = _progress_text()
+	_update_tips(dt)
+
+func _update_tips(dt: float) -> void:
+	if tip_t > 0.0:
+		tip_t -= dt
+		tip_box.modulate.a = clampf(minf(tip_t, 3.4 - tip_t) / 0.3, 0.0, 1.0)
+		return
+	tip_box.modulate.a = 0.0
+	if not _interactive() or level != "quake" or under or bike_on or state != "play" or tips_seen.size() >= 3:
+		return
+	if not tips_seen.has("steer") and run_clock > 2.5:
+		_tip("steer")
+		return
+	var pz := -dist
+	for d in things:
+		if d.done:
+			continue
+		var kind := ""
+		if d.t in ["log", "fissure"]:
+			kind = "jump"
+		elif d.t in ["beam", "drip"]:
+			kind = "duck"
+		if kind == "" or tips_seen.has(kind):
+			continue
+		var ahead: float = pz - float(d.z)
+		if ahead > 8.0 and ahead < 30.0 and absf(float(d.x) - px) < float(d.hw) + 1.5:
+			_tip(kind)
+			return
+
+func _tip(kind: String) -> void:
+	tips_seen.append(kind)
+	_save_progress()
+	tip_label.text = _tip_text(kind)
+	tip_t = 3.4
+
+func _tip_text(kind: String) -> String:
+	var keys := not touch_ui
+	var btns := _show_buttons()
+	match kind:
+		"steer":
+			if keys:
+				return "Steer with the arrow keys, A and D, or the left stick"
+			if S.motion == "tilt":
+				return "Tilt the phone to steer"
+			return "Hold the left and right arrows to steer" if btns else "Swipe left or right to steer"
+		"jump":
+			if keys:
+				return "Jump with Up, W, Space or (A)"
+			return "Tap the up arrow to jump" if btns else "Swipe up to jump"
+		"duck":
+			if keys:
+				return "Duck with Down, S or (B)"
+			return "Hold the down arrow to duck" if btns else "Swipe down to duck"
+	return ""
+
+# ---------------------------------------------------------------- end of a run
+func _finish_run(title: String, sub: String, won: bool, info: Dictionary) -> void:
+	var key: String = info.get("key", retry_level)
+	var eligible: bool = info.get("eligible", true) and not info.get("test", false)
+	var pct := 100 if won else int(floorf(clampf(float(info.get("prog", 0.0)), 0.0, 1.0) * 100.0))
+	var prev := int(rec_best.get(key, 0))
+	var new_best := false
+	if eligible and _records_on():
+		if won:
+			_level_cleared(key)
+		elif pct > prev:
+			rec_best[key] = pct
+			new_best = prev > 0
+			_save_progress()
+	_space_teardown()
+	_return_teardown()
+	flash = 0.0
+	shake = 0.0
+	cap_t = 0.0
+	tip_t = 0.0
+	_show_menu("JUST SURVIVE", LEVEL_SUBS[retry_level], "RUN")
+	if tour >= 0:
+		return
+	_show_end(title, sub, won, info, pct, prev, new_best)
+
+func _build_end() -> void:
+	end_box = Control.new()
+	end_box.set_anchors_preset(Control.PRESET_FULL_RECT)
+	end_box.visible = false
+	ov_root.add_child(end_box)
+	_dim(end_box, 0.5)
+	var cc := CenterContainer.new()
+	cc.set_anchors_preset(Control.PRESET_FULL_RECT)
+	end_box.add_child(cc)
+	var card := _card()
+	cc.add_child(card)
+	var vb := VBoxContainer.new()
+	vb.custom_minimum_size.x = 800
+	vb.add_theme_constant_override("separation", 22)
+	card.add_child(vb)
+	end_title = _big_title("", 96)
+	vb.add_child(end_title)
+	end_why = _text("", 40, Color8(240, 222, 196))
+	vb.add_child(end_why)
+	var gap := Control.new()
+	gap.custom_minimum_size.y = 8
+	vb.add_child(gap)
+	end_area = _text("", 32, Color8(240, 150, 80), false)
+	vb.add_child(end_area)
+	end_bar = Control.new()
+	end_bar.custom_minimum_size = Vector2(0, 30)
+	vb.add_child(end_bar)
+	var track := Panel.new()
+	track.set_anchors_preset(Control.PRESET_FULL_RECT)
+	track.add_theme_stylebox_override("panel", _flat(Color(1, 1, 1, 0.12), 15))
+	end_bar.add_child(track)
+	end_fill = Panel.new()
+	end_fill.anchor_bottom = 1.0
+	end_fill.add_theme_stylebox_override("panel", _flat(Color8(232, 120, 46), 15))
+	end_bar.add_child(end_fill)
+	end_tick = ColorRect.new()
+	end_tick.color = Color(1.0, 0.94, 0.84, 0.95)
+	end_tick.anchor_bottom = 1.0
+	end_tick.offset_left = -3
+	end_tick.offset_right = 3
+	end_tick.offset_top = -8
+	end_tick.offset_bottom = 8
+	end_bar.add_child(end_tick)
+	end_stats = _text("", 38, Color(1.0, 0.94, 0.84), false)
+	vb.add_child(end_stats)
+	end_badge = _text("NEW BEST!", 46, Color8(250, 190, 120), false)
+	vb.add_child(end_badge)
+	var gap2 := Control.new()
+	gap2.custom_minimum_size.y = 12
+	vb.add_child(gap2)
+	end_again = _obtn("TRY AGAIN", 0, 150, true)
+	end_again.add_theme_font_size_override("font_size", 64)
+	end_again.pressed.connect(func():
+		_close_all_ov()
+		_start())
+	vb.add_child(end_again)
+	var menu := _obtn("Menu", 0, 110)
+	menu.pressed.connect(_back_ov)
+	vb.add_child(menu)
+
+func _show_end(title: String, sub: String, won: bool, info: Dictionary, pct: int, prev: int, new_best: bool) -> void:
+	end_title.text = title
+	_fit_label(end_title, 96, 790.0)
+	end_why.text = sub
+	end_why.visible = sub != ""
+	var eligible: bool = info.get("eligible", true)
+	var cleared := 0
+	for k in LEVEL_ORDER:
+		if rec_cleared.get(k, false):
+			cleared += 1
+	if won:
+		end_area.text = "LEVELS CLEARED: %d OF %d" % [cleared, LEVEL_ORDER.size()]
+		end_bar.visible = false
+		end_stats.text = "Time %s" % _fmt_time(run_clock)
+		end_again.text = "PLAY AGAIN"
+	else:
+		end_area.text = str(info.get("area", "")).to_upper() + ("  (SECRET)" if not eligible else "")
+		end_bar.visible = true
+		end_fill.anchor_right = pct / 100.0
+		end_fill.offset_right = 0.0
+		end_tick.visible = eligible and prev > pct
+		end_tick.anchor_left = prev / 100.0
+		end_tick.anchor_right = prev / 100.0
+		var best := maxi(prev, pct)
+		if eligible and best > 0:
+			end_stats.text = "%d%%     Best %d%%     %s" % [pct, best, _fmt_time(run_clock)]
+		else:
+			end_stats.text = "%d%%     %s" % [pct, _fmt_time(run_clock)]
+		end_again.text = "TRY AGAIN"
+	end_badge.visible = new_best
+	menu_box.visible = false
+	_open_ov(end_box)
+
+# ---------------------------------------------------------------- pause: countdown back in
+func _can_pause_now() -> bool:
+	return _can_pause() or (resume_t > 0.0 and get_tree().paused)
+
+func _resume() -> void:
+	_close_all_ov()
+	if S.resume_countdown and _interactive():
+		resume_t = RESUME_STEP * 3.0
+		count_label.visible = true
+	else:
+		_unpause()
+
+func _update_countdown(dt: float) -> void:
+	if resume_t <= 0.0:
+		return
+	resume_t -= dt / maxf(Engine.time_scale, 0.01)
+	if resume_t <= 0.0:
+		_unpause()
+		return
+	var n := int(ceilf(resume_t / RESUME_STEP))
+	var f := (resume_t - (n - 1) * RESUME_STEP) / RESUME_STEP     # 1 -> 0 through each number
+	count_label.text = str(n)
+	count_label.pivot_offset = count_label.size * 0.5
+	var s := 0.75 + 0.45 * f
+	count_label.scale = Vector2(s, s)
+	count_label.modulate.a = clampf(f * 3.0, 0.0, 1.0)
+
+func _pause_refresh() -> void:
+	pause_sub.text = _area_name()
+	for i in pause_hearts.size():
+		var h: TextureRect = pause_hearts[i]
+		h.visible = i < max_hp()
+		h.modulate = Color(0.94, 0.35, 0.24, 1.0 if i < health else 0.25)
+	var bits: Array = []
+	if state in ["play", "bike", "carrun", "chute"]:
+		bits.append(_progress_text())
+		var best := int(rec_best.get(cur_lvl, 0))
+		if best > 0 and not _secret():
+			bits.append("best %d%%" % best)
+	pause_stat.text = "     " + "  ·  ".join(bits) if bits.size() > 0 else ""
+
+# ---------------------------------------------------------------- settings controls
+func _row_base(parent: Control, label: String, show_fn: Callable) -> HBoxContainer:
+	var row := PanelContainer.new()
+	row.add_theme_stylebox_override("panel", _sb(Color(0.12, 0.085, 0.06, 0.7), 24))
+	row.custom_minimum_size.y = 118
+	row.mouse_filter = Control.MOUSE_FILTER_PASS
+	var hb := HBoxContainer.new()
+	hb.add_theme_constant_override("separation", 16)
+	row.add_child(hb)
+	var lab := Label.new()
+	lab.text = label
+	lab.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	lab.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	lab.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	lab.add_theme_color_override("font_color", Color(1.0, 0.94, 0.84))
+	_ts(lab, 38)
+	hb.add_child(lab)
+	parent.add_child(row)
+	set_rows.append([row, null, Callable(), show_fn, false])
+	return hb
+
+func _switch_tex(on: bool) -> ImageTexture:
+	if sw_tex.has(on):
+		return sw_tex[on]
+	var w := 132
+	var h := 72
+	var r := h * 0.5
+	var img := Image.create(w, h, false, Image.FORMAT_RGBA8)
+	var track := Color8(232, 120, 46) if on else Color(1, 1, 1, 0.22)
+	var kx := (w - r) if on else r
+	for y in h:
+		for x in w:
+			var p := Vector2(x + 0.5, y + 0.5)
+			var dt := p.distance_to(Vector2(clampf(p.x, r, w - r), r)) - r
+			var at := clampf(0.5 - dt, 0.0, 1.0)
+			var dk := p.distance_to(Vector2(kx, r)) - (r - 7.0)
+			var ak := clampf(0.5 - dk, 0.0, 1.0)
+			var c := Color(track.r, track.g, track.b, track.a * at)
+			img.set_pixel(x, y, c.blend(Color(1.0, 0.965, 0.91, ak)))
+	sw_tex[on] = ImageTexture.create_from_image(img)
+	return sw_tex[on]
+
+func _knob_tex(hl: bool) -> ImageTexture:
+	if knob_tex.has(hl):
+		return knob_tex[hl]
+	var n := 60
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	var r := n * 0.5
+	for y in n:
+		for x in n:
+			var d := Vector2(x + 0.5 - r, y + 0.5 - r).length()
+			var c := Color(1.0, 0.965, 0.91, clampf(r - 9.0 - d + 0.5, 0.0, 1.0))
+			if hl:
+				# a ring round the knob while it has focus
+				var ring := clampf(1.0 - absf(d - (r - 4.0)) / 3.0, 0.0, 1.0)
+				c = Color(0.91, 0.47, 0.18, ring).blend(c)
+			img.set_pixel(x, y, c)
+	knob_tex[hl] = ImageTexture.create_from_image(img)
+	return knob_tex[hl]
+
+func _row_switch(parent: Control, label: String, key: String, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var sw := Button.new()
+	sw.custom_minimum_size = Vector2(150, 96)
+	sw.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sw.icon_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	sw.mouse_filter = Control.MOUSE_FILTER_PASS
+	var clear := StyleBoxEmpty.new()
+	for k in ["normal", "hover", "pressed", "hover_pressed"]:
+		sw.add_theme_stylebox_override(k, clear)
+	for k in ["icon_normal_color", "icon_hover_color", "icon_pressed_color", "icon_focus_color", "icon_hover_pressed_color"]:
+		sw.add_theme_color_override(k, Color(1, 1, 1))
+	_focusable(sw)
+	sw.pressed.connect(func():
+		S[key] = not bool(S[key])
+		_settings_changed())
+	hb.add_child(sw)
+	set_sync.append(func(): sw.icon = _switch_tex(bool(S[key])))
+
+func _row_slider(parent: Control, label: String, key: String, lo: float, hi: float, stp: float, fmt: Callable, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var sl := HSlider.new()
+	sl.min_value = lo
+	sl.max_value = hi
+	sl.step = stp
+	sl.custom_minimum_size = Vector2(340, 92)
+	sl.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	sl.scrollable = false
+	sl.focus_mode = Control.FOCUS_ALL
+	var track := _flat(Color(1, 1, 1, 0.16), 7)
+	track.content_margin_top = 6
+	track.content_margin_bottom = 6
+	var fill := _flat(Color8(232, 120, 46), 7)
+	fill.content_margin_top = 6
+	fill.content_margin_bottom = 6
+	sl.add_theme_stylebox_override("slider", track)
+	sl.add_theme_stylebox_override("grabber_area", fill)
+	sl.add_theme_stylebox_override("grabber_area_highlight", fill)
+	sl.add_theme_icon_override("grabber", _knob_tex(false))
+	sl.add_theme_icon_override("grabber_highlight", _knob_tex(true))
+	sl.add_theme_icon_override("grabber_disabled", _knob_tex(false))
+	hb.add_child(sl)
+	var val := Label.new()
+	val.custom_minimum_size.x = 120
+	val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	val.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	val.add_theme_color_override("font_color", Color8(250, 190, 120))
+	_ts(val, 36)
+	hb.add_child(val)
+	sl.value_changed.connect(func(v: float):
+		S[key] = v
+		_settings_changed())
+	set_sync.append(func():
+		sl.set_value_no_signal(float(S[key]))
+		val.text = str(fmt.call(float(S[key]))))
+
+# a segmented control: every choice visible, the current one filled in
+func _row_seg(parent: Control, label: String, names: Array, get_i: Callable, set_i: Callable, show_fn: Callable = Callable()) -> void:
+	var hb := _row_base(parent, label, show_fn)
+	var seg := HBoxContainer.new()
+	seg.add_theme_constant_override("separation", 6)
+	seg.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	hb.add_child(seg)
+	var btns: Array = []
+	var w := maxf(120.0, 480.0 / names.size())
+	for i in names.size():
+		var b := Button.new()
+		b.text = names[i]
+		b.custom_minimum_size = Vector2(w, 90)
+		b.mouse_filter = Control.MOUSE_FILTER_PASS
+		_ts(b, 32)
+		_focusable(b)
+		b.pressed.connect(func():
+			set_i.call(i)
+			_settings_changed())
+		seg.add_child(b)
+		btns.append(b)
+	set_sync.append(func():
+		var cur: int = get_i.call()
+		for j in btns.size():
+			var on: bool = j == cur
+			var bg := Color8(232, 120, 46) if on else Color(1, 1, 1, 0.07)
+			var b: Button = btns[j]
+			b.add_theme_stylebox_override("normal", _sb(bg, 22))
+			b.add_theme_stylebox_override("hover", _sb(bg.lightened(0.08), 22))
+			b.add_theme_stylebox_override("pressed", _sb(bg.darkened(0.1), 22))
+			for c in ["font_color", "font_hover_color", "font_pressed_color", "font_focus_color", "font_hover_pressed_color"]:
+				b.add_theme_color_override(c, Color8(22, 12, 5) if on else Color(1.0, 0.94, 0.84)))
+
+func _row_seg_key(parent: Control, label: String, key: String, values: Array, names: Array, show_fn: Callable = Callable()) -> void:
+	_row_seg(parent, label, names, func(): return maxi(0, values.find(S[key])), func(i: int): S[key] = values[i], show_fn)
+
+func _row_info(parent: Control, label: String, value_fn: Callable) -> void:
+	var hb := _row_base(parent, label, Callable())
+	var val := Label.new()
+	val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	val.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	val.add_theme_color_override("font_color", Color8(250, 190, 120))
+	_ts(val, 36)
+	hb.add_child(val)
+	set_rows.append([hb, val, value_fn, Callable(), false])
+
+# ---------------------------------------------------------------- extras
+func _build_extras() -> void:
+	var p := _ov_panel("EXTRAS", 230)
+	extras_box = p[0]
+	var vb: VBoxContainer = p[1]
+	_header(vb, "Your records")
+	for k in LEVEL_ORDER:
+		_row_info(vb, _level_title(k), func(): return _record_text(k))
+	_header(vb, "Watch")
+	tour_btn = _row_action(vb, "Every cutscene and secret, back to back", "Watch", func():
+		_close_all_ov()
+		_start_tour())
+	_row_action(vb, "The opening scene, then play on", "Replay", func():
+		_close_all_ov()
+		cine_seen = false
+		retry_level = "quake"
+		_update_level_btn()
+		_start())
+	_header(vb, "Help")
+	_row_action(vb, "Choose how you play: buttons, swipe or tilt", "Choose", func(): _open_onboard(Callable()))
+	var foot := _ov_footer(extras_box)
+	var done := _obtn("Done", 500, 120, true)
+	done.pressed.connect(_back_ov)
+	foot.add_child(done)
+
+# ---------------------------------------------------------------- first launch: how will you play?
+func _build_onboard() -> void:
+	var p := _ov_panel("HOW WILL YOU PLAY?", 230)
+	ob_box = p[0]
+	var vb: VBoxContainer = p[1]
+	vb.add_theme_constant_override("separation", 20)
+	_note(vb, "Pick what suits you. You can change any of this later in Settings.")
+	for s in [["buttons", "Buttons", "Arrows on screen: steer bottom-left, jump and duck on the right."],
+			["swipe", "Swipe", "Swipe left or right to steer, up to jump, down to duck. Nothing on screen."],
+			["tilt", "Tilt", "Tilt the phone to steer. Swipe up to jump and down to duck."]]:
+		# the card grows with its text (the text size setting can make it wrap more): a
+		# container holds the button (the card face, behind) and the words (in front)
+		var holder := PanelContainer.new()
+		holder.add_theme_stylebox_override("panel", StyleBoxEmpty.new())
+		holder.mouse_filter = Control.MOUSE_FILTER_PASS
+		vb.add_child(holder)
+		var b := Button.new()
+		b.mouse_filter = Control.MOUSE_FILTER_PASS
+		_focusable(b)
+		holder.add_child(b)
+		var mc := MarginContainer.new()
+		for side in ["left", "right"]:
+			mc.add_theme_constant_override("margin_" + side, 40)
+		for side in ["top", "bottom"]:
+			mc.add_theme_constant_override("margin_" + side, 24)
+		mc.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		holder.add_child(mc)
+		var inner := VBoxContainer.new()
+		inner.alignment = BoxContainer.ALIGNMENT_CENTER
+		inner.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		mc.add_child(inner)
+		var t := _text(s[1], 54, Color(1.0, 0.94, 0.84), false)
+		t.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		inner.add_child(t)
+		var d := _text(s[2], 34, Color(1.0, 0.94, 0.84, 0.72))
+		d.horizontal_alignment = HORIZONTAL_ALIGNMENT_LEFT
+		inner.add_child(d)
+		b.pressed.connect(func(): _ob_choose(s[0]))
+		ob_cards[s[0]] = b
+	# tilt only where there's a motion sensor to be had
+	set_rows.append([(ob_cards.tilt as Control).get_parent(), null, Callable(), func(): return touch_ui and (OS.has_feature("mobile") or OS.has_feature("web")), false])
+	set_sync.append(func():
+		for k in ob_cards:
+			var on: bool = k == ob_pick
+			var sb := _sb(Color(0.24, 0.15, 0.08, 0.96) if on else Color(0.16, 0.11, 0.08, 0.92), 30,
+				Color8(232, 120, 46) if on else Color(1.0, 0.92, 0.78, 0.15), 6 if on else 2)
+			for st in ["normal", "hover", "pressed", "hover_pressed"]:
+				(ob_cards[k] as Button).add_theme_stylebox_override(st, sb))
+	_header(vb, "Comfort")
+	_row_seg_key(vb, "Text size", "text_size", [1.0, 1.15, 1.3], ["Default", "Large", "Larger"])
+	_row_seg(vb, "Screen shake and flashes", ["Full", "Reduced"], func(): return 1 if float(S.shake) < 0.5 else 0, func(i: int):
+		S.shake = 0.25 if i == 1 else 1.0
+		S.flashes = 0.25 if i == 1 else 1.0)
+	var foot := _ov_footer(ob_box)
+	var go := _obtn("Let's go", 560, 130, true)
+	go.add_theme_font_size_override("font_size", 52)
+	go.pressed.connect(func():
+		var then := ob_then
+		ob_then = Callable()
+		_back_ov()
+		if then.is_valid():
+			then.call())
+	foot.add_child(go)
+
+func _open_onboard(then: Callable) -> void:
+	ob_then = then
+	if S.motion == "tilt":
+		ob_pick = "tilt"
+	elif S.buttons == "hide" and S.swipe:
+		ob_pick = "swipe"
+	else:
+		ob_pick = "buttons"
+	_open_ov(ob_box)
+
+func _ob_choose(k: String) -> void:
+	ob_pick = k
+	match k:
+		"buttons":
+			S.buttons = "auto"
+			if S.motion == "tilt":
+				S.motion = "off"
+		"swipe":
+			S.buttons = "hide"
+			S.swipe = true
+			if S.motion == "tilt":
+				S.motion = "off"
+		"tilt":
+			S.buttons = "hide"
+			S.swipe = true
+			S.motion = "tilt"
+			_ask_motion_permission()
+			_calibrate_tilt()
+	_settings_changed()
+
+# RUN on the main menu: the first time on a touch screen, ask how you'll play first
+func _on_run() -> void:
+	if not onboarded and touch_ui:
+		_open_onboard(_start)
+		return
+	_start()
+
+# ---------------------------------------------------------------- icons
+func _gear_tex() -> ImageTexture:
+	var n := 80
+	var img := Image.create(n, n, false, Image.FORMAT_RGBA8)
+	for y in n:
+		for x in n:
+			var cov := 0.0
+			for sy in 2:
+				for sx in 2:
+					var p := Vector2((x + 0.25 + sx * 0.5) / n - 0.5, (y + 0.25 + sy * 0.5) / n - 0.5)
+					var r := p.length()
+					var outer := 0.33 + (0.12 if cos(atan2(p.y, p.x) * 8.0) > 0.25 else 0.0)
+					if r <= outer and r >= 0.14:
+						cov += 0.25
+			img.set_pixel(x, y, Color(1, 1, 1, cov))
+	return ImageTexture.create_from_image(img)

@@ -6,10 +6,10 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
 ## Open it
 1. Install Godot 4.3+ (standard build) from godotengine.org.
 2. Project Manager → Import → select `project.godot`.
-3. Press F5. On desktop: arrows/WASD to steer, Space/Up jump (twice for double jump), Down duck.
+3. Press F5. On desktop: arrows/WASD to steer, Space/Up jump (twice for double jump), Down duck. Esc pauses. Gamepads work too (left stick/D-pad steer, A jump, B duck, LB/RB/Y look, Start pause).
 
 ## What's in
-- Four looks, cycled with the button under RUN on the menu (remembered between runs): **Cel shaded** (flat two-tone lighting, ink outlines), **PS1 / N64** (low-res pixels, dither, wobbling vertices) and **Soft pastel** (soft shading, no outlines, muted pastel colours, thick layered mist, sun haze) and **90s retro** (chunky pixels, gritty high-contrast textures, stepped lighting that darkens in bands with distance, a small hard-banded palette, red dawn skies). Command line: `-- --cel`, `-- --ps1`, `-- --pastel` or `-- --retro` forces one.
+- Four looks, picked in Settings > Display (remembered between runs): **Cel shaded** (flat two-tone lighting, ink outlines), **PS1 / N64** (low-res pixels, dither, wobbling vertices) and **Soft pastel** (soft shading, no outlines, muted pastel colours, thick layered mist, sun haze) and **90s retro** (chunky pixels, gritty high-contrast textures, stepped lighting that darkens in bands with distance, a small hard-banded palette, red dawn skies). Command line: `-- --cel`, `-- --ps1`, `-- --pastel` or `-- --retro` forces one.
 - Stormy sky, smoke columns on the horizon, slabs peeling off the canyon walls, burning wrecked cars, rubble at the wall feet, leaning poles with torn wires, pre-cracked road
 - Tremors drag you sideways and crack the floor; procedural heartbeat, breathing and rumble (no sound files). No footsteps: the running sound is your breathing, which gets faster and heavier the longer you've been running
 - Canyon walls, pine trees (snapped after the quake), utility poles, roadside boulders, road that turns to dirt track and mud
@@ -19,8 +19,8 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
 - First-person run, double jump, duck, health + medkits, stamina vignette (the only HUD besides hearts and %)
 - Tease / rupture / climax pacing, fissures, falling beams, falling boulders with ground markers
 - Collapse wall behind you (look BEHIND to see it); hits pull it closer
-- Look left / right / behind buttons, plus gyroscope look on a phone
-- Swipe controls anywhere off the buttons: swipe left/right to steer, up to jump (climb in the skydive, paddle burst in the kayak), down to duck/dive. Keep your finger down after a swipe to hold that direction. The on-screen arrow buttons still work too.
+- Look left / right / behind buttons (Q / E / X on a keyboard), plus optional gyroscope look on a phone (Settings > Controls > Motion)
+- Swipe controls (on by default, Settings > Controls > Swipe) anywhere off the buttons: swipe left/right to steer, up to jump (climb in the skydive, paddle burst in the kayak), down to duck/dive. Keep your finger down after a swipe to hold that direction. The on-screen arrow buttons still work too.
 - The menu shows a live preview of the level you pick, playing in the background as you flip through levels.
 - Next level setting: *In order* plays earthquake, tsunami, skydive, volcano escape, the road home in story order from the level you pick. *Surprise me* plays the rest in a random order, so you never know which disaster comes next. Saved between sessions.
 - The skydive has three endings, chosen by which level comes next: the volcano erupts (leads straight into the dirt-bike escape), an earthquake rips the valley apart as you land (leads into the earthquake level), or a meteor hits the ocean and a tsunami pours down the valley (leads into the kayak). With Surprise me on, a skydive that ends the run picks one of the three at random. Test flags: `--skyend --endquake`, `--skyend --endtsunami`.
@@ -38,10 +38,10 @@ Tested on Godot 4.7.2. Run with `-- --autostart` on the command line to skip the
   Open `build/ios/JustSurvive.xcodeproj`, pick your iPhone and Run. The preset only writes the Xcode project (`build/` isn't committed); set your own team ID in the preset (`application/app_store_team_id`) if you're not on the same Apple team. The iOS Simulator can't run Godot 4.8's renderers, so test on a device.
 
 ## Watch the animations
-The menu's top button plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
+Extras > Watch plays a tour of every set piece without playing: the opening cinematic, the fallen redwoods, a mudslide, the run off the cliff into the kayak with the tsunami look-back, then lightning around the kayak, then the seaplane rescue. SKIP moves to the next scene. Command line: `-- --tour`.
 
 ## Opening
-First start of Valley collapse plays a 12 s cinematic: driving through the redwoods, the quake hits, a redwood falls on the car, you get out, the road opens and swallows the car, RUN! A SKIP button is top right; retries skip it. `-- --nocine` skips it from the command line.
+First start of Valley collapse plays a 12 s cinematic: driving through the redwoods, the quake hits, a redwood falls on the car, you get out, the road opens and swallows the car, RUN! A SKIP button is top right. It plays once ever (remembered in `user://style.cfg`); Extras > Replay plays it again. `-- --nocine` skips it from the command line.
 
 ## Tsunami level
 - Intro: you turn and see the wave towering behind you, then PADDLE!
@@ -84,3 +84,32 @@ Snow avalanche, Volcano, Skydive, Endless mode with checkpoints.
 - After you jump into the pit: a white flash and you fall in slow motion through a white void toward R'lyeh: cyclopean greenish-black monoliths leaning at wrong angles, titan-sized arches and ledges, glowing glyphs and slime, fragments drifting loose, a second city hanging upside down, and the stepped citadel with its carved portal. The camera pulls back from you (a speck) until Cthulhu, whole, fills the view, clinging to his city with both hands, wings spread. His eyes open on you. TO BE CONTINUED.
 - The junction now reads GO HOME (left), CONTINUE (right) or YIELD (a yield sign straight ahead: do nothing and the car stops). The doom ending's Earth is a painted map of the real continents with clouds, and several impacts break out across it.
 - The void after the jump is the same shifting purple sky as above the house, with the black hole behind him; Cthulhu is olive-green with a wrinkled brain-like head, burning eyes and a swaying beard of tentacles, and at the end he leans in and reaches for you.
+
+## Menu, settings and controls
+- Main menu: the title up top, then RUN, a level picker (with your best % or "Cleared" under it) and a difficulty picker (`<` / `>` or tap the name), and Extras. Settings is the gear top right. Works with touch, mouse, keyboard or gamepad (arrows/D-pad move the focus, left/right change a picker, Enter/A picks).
+- First launch on a phone (or the first RUN on any touch screen): "How will you play?" picks Buttons, Swipe or Tilt, plus text size and reduced shake/flashes. Extras and Settings > Controls can open it again.
+- One-time tips the first time you need to steer, jump and duck in Valley collapse, worded for what you play with (buttons, swipe, tilt or keyboard).
+- In a run: a progress bar along the top (altitude on the skydive) with a tick at your best; it reddens and pulses as the collapse or wave closes in. The movement buttons only show while you're in control (not in cutscenes), are outlined rather than filled, and fade back after 4 s untouched (Settings > Controls). The look buttons are one BEHIND button just above jump; "All" adds look left/right beside it.
+- Pause: the II button top right, Esc/P or Start. A card over the paused run with your hearts, progress and best: Resume (3-2-1 countdown back in, can be turned off), Restart level and Quit to menu (both need a second tap), Settings. The game also pauses itself when the app goes to the background (Settings > Game).
+- End of a run: a card with how it ended, how far you got (bar, %, best, NEW BEST), the time, TRY AGAIN (straight back in) and Menu. Wins and the special endings show levels cleared. Records live in `[progress]` in `user://style.cfg`; dev warps and god mode don't count.
+- Extras: your record on every level, the animation tour, replay the opening, the controls picker.
+- Settings (saved in `user://style.cfg`, `[settings]` section):
+  - Switches for on/off, sliders for amounts, segmented buttons for small choices; the look and difficulty keep their `<` `>` steppers. All of it works with a gamepad.
+  - Game: difficulty, next-level order, auto-pause, resume countdown, volume, vibration on/off and strength, Reset (two taps).
+  - Controls: on-screen buttons Auto (shown on touch screens until a keyboard/gamepad is used) / Show / Hide, jump and duck on the right or left, button opacity, fade when idle, look buttons Off / Behind / All, swipe controls on/off and sensitivity, motion controls Off / Tilt / Look (gyro). Tilt has sensitivity, dead zone, invert, recentre at the start of each run, and a Set centre button; a live readout shows the tilt angle and the steering it gives.
+  - Display: look and detail (both reload the game, main menu only), text size Default / Large / Larger (captions, tips, menus and settings), screen rotation (phones), screen shake and flash strength (comfort), frame-rate readout.
+- Tilt steering is analog (a little tilt steers a little); on-screen buttons, keys and swipes are full lock and win over it. A gamepad's left stick is analog too.
+- The motion sensors are switched on in `project.godot` (`input_devices/sensors/*`): Godot leaves them off by default, so the old gyro look never got any data.
+
+## Developer menu
+Open it with the DEV button on the menu, Developer in the pause menu, or F1 / backtick / the gamepad's Back button. It's always there in debug builds; in a release build tap the build number (bottom of the menu) 7 times to unlock it (Lock hides it again).
+- God mode, frame rate and draw calls, an on-screen input readout (buttons, swipes, steering, tilt, gyro, gamepads, state), game speed 0.25x-4x.
+- In a run: refill hearts, take a hit, die now.
+- Warp to any level or set piece: the same test flags as the command line (`--rescue`, `--skyend --endquake`, `--carend --goleft`, ...), applied by reloading the game. They stay on until you quit to the menu.
+- Reset settings, clear progress (records, tips, the opening, the first-launch picker), erase all saved data (tap twice), build/engine/device info.
+- Test flags for the overlays: `--settings=game|controls|display`, `--devmenu`, `--pausemenu`, `--onboard`, `--extras`, `--endcard`, `--endwin`.
+
+## Screens, rotation and foldables
+- The game runs in portrait or landscape (`window/handheld/orientation=6`, sensor). Menus turn with the phone; during a run the screen stays as it is, so tilting to steer can't flip it. Settings > Display > Screen rotation: Auto / Portrait / Landscape (phones only).
+- On a foldable (iPhone Duo): portrait on the outer screen, landscape filling the inner screen. Folding or unfolding mid-run pauses the game, re-fits the UI to the new safe area, and the tilt recentres when you resume. Landscape keeps the vertical field of view, so you see more to the sides.
+- Settings, pause and dev panels stay 1200 units wide on wide screens.
