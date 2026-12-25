@@ -916,6 +916,7 @@ func _load_style() -> void:
 
 func _save_and_reload(key: String, value) -> void:
 	_save_settings({key: value})
+	self[key] = value  # keep the live value in step, or the next settings save writes the old one back
 	get_tree().paused = false
 	get_tree().reload_current_scene()
 
